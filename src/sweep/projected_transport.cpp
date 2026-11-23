@@ -360,8 +360,55 @@ void ProjectedTransport::build_traces()
   // Rows per basis group (one with spatial_basis): a trace row is a point of
   // one group of a basis vector, read at g Ns + dof
   const int64_t G = basis_groups_, Ns = num_space_;
+  // Which flat normals are bordered through the volume stack
+  // (Options::flat_stack_ratio): per normal its trace rows and its distinct
+  // DEPENDENCY patterns over its faces (sets sharing one share K_{a,n})
+  normal_stacked_.assign(normals_.size(), 0);
+  stacked_.clear();
+  face_slots_ = 0;
+  for (size_t n = 0; n < normals_.size(); n++) {
+    const auto nn = static_cast<int64_t>(n);
+    int64_t count = 0;
+    for (const auto& fp : faces_)
+      if (fp.normal == nn)
+        count += G * S.patches_[fp.unit].disc->faces()[fp.face].weights.numel();
+    StackedNormal sn;
+    sn.normal = nn;
+    sn.count = count;
+    sn.pattern_of_set.assign(num_sets_, -1);
+    std::vector<std::vector<uint8_t>> patterns;
+    for (int64_t a = 0; a < num_sets_; a++) {
+      std::vector<uint8_t> pattern;
+      bool any = false;
+      for (const auto& fp : faces_)
+        if (fp.normal == nn) {
+          const uint8_t on = fp.internal && fp.dependency[a];
+          pattern.push_back(on);
+          any |= on != 0;
+        }
+      if (!any)
+        continue;
+      const auto it = std::find(patterns.begin(), patterns.end(), pattern);
+      sn.pattern_of_set[a] = it - patterns.begin();
+      if (it == patterns.end()) {
+        patterns.push_back(std::move(pattern));
+        sn.pattern_set.push_back(a);
+      }
+    }
+    const double slots = 1.0 + 2.0 * static_cast<double>(patterns.size());
+    if (count > 0 && options_.flat_stack_ratio > 0.0 &&
+        slots * static_cast<double>(G * Ns) <=
+          options_.flat_stack_ratio * static_cast<double>(count)) {
+      normal_stacked_[n] = 1;
+      sn.slot = face_slots_;
+      face_slots_ += static_cast<int64_t>(slots);
+      stacked_.push_back(std::move(sn));
+    }
+  }
+
   // Row ranges: assign each face its block [row0, row0 + G Qf) in the order
-  // flat-by-normal, then curved; `order` is that face order
+  // flat-by-normal (stacked normals first: their rows are gather data only,
+  // never stored as traces), then curved; `order` is that face order
   std::vector<size_t> order;
   normal_rows_.assign(normals_.size(), {0, 0});
   int64_t row = 0;
@@ -373,13 +420,21 @@ void ProjectedTransport::build_traces()
     row += fp.rows;
     order.push_back(k);
   };
-  for (size_t n = 0; n < normals_.size(); n++) {
+  auto place_normal = [&](size_t n) {
     normal_rows_[n].first = row;
     for (size_t k = 0; k < faces_.size(); k++)
       if (faces_[k].normal == static_cast<int64_t>(n))
         place(k);
     normal_rows_[n].second = row - normal_rows_[n].first;
+  };
+  for (auto& sn : stacked_) {
+    place_normal(static_cast<size_t>(sn.normal));
+    sn.row0 = normal_rows_[sn.normal].first;
   }
+  trace_offset_ = row;
+  for (size_t n = 0; n < normals_.size(); n++)
+    if (!normal_stacked_[n])
+      place_normal(n);
   for (size_t k : curved_)
     place(k);
   num_trace_rows_ = row;
@@ -696,9 +751,9 @@ void ProjectedTransport::reset()
   for (auto& K : scatter_)
     K.resize(0, 0);
   source_.resize(num_moments_ * static_cast<int64_t>(collision_.size()), 0);
-  traces_own_.resize(num_trace_rows_, 0);
+  traces_own_.resize(num_trace_rows_ - trace_offset_, 0);
   if (any_internal_)
-    traces_upwind_.resize(num_trace_rows_, 0);
+    traces_upwind_.resize(num_trace_rows_ - trace_offset_, 0);
   source_all_ = torch::Tensor();
   for (auto& F : outflow_)
     F.resize(0, 0);
@@ -790,7 +845,8 @@ void ProjectedTransport::extend(const torch::Tensor& X)
                        ? static_cast<int64_t>(blocks.size())
                        : 2 * num_orders_;
   const int64_t K = k0 + Ks;
-  auto stack = torch::zeros({K, p, GN}, F64);
+  // Then the stacked flat normals' slots (Options::flat_stack_ratio)
+  auto stack = torch::zeros({K + face_slots_, p, GN}, F64);
   {
     // M P_j over every group (Options::scattering), reused per j
     std::vector<double> mp(Ks > 0 ? static_cast<size_t>(GN) : 0);
@@ -834,9 +890,69 @@ void ProjectedTransport::extend(const torch::Tensor& X)
       }
     }
   }
+  // Stacked flat normals: their face operators applied to each P_j in full
+  // space, one pass over the normal's gather rows (the traces T P_j and
+  // T^nb P_j at a point, scattered back through the same rows):
+  //   F_n P            = T^T W T P            slot
+  //   K_{k,n} P        = T^T W_k T^nb P       slot + 1 + 2k  (new columns)
+  //   K_{k,n}^T P      = T^nb^T W_k T P       slot + 2 + 2k  (new rows)
+  // W = |n_q| w_q (normal_measure_), W_k the same on pattern k's DEPENDENCY
+  // faces (zero elsewhere). Padded gather entries (value 0) add nothing
+  if (face_slots_ > 0) {
+    double* st = stack.data_ptr<double>();
+    const int64_t A = own_value_.size(1);
+    const int64_t* oidx = own_index_.data_ptr<int64_t>();
+    const double* oval = own_value_.data_ptr<double>();
+    const int64_t* uidx =
+      any_internal_ ? upwind_index_.data_ptr<int64_t>() : nullptr;
+    const double* uval =
+      any_internal_ ? upwind_value_.data_ptr<double>() : nullptr;
+    for (const auto& sn : stacked_) {
+      const double* m = normal_measure_[sn.normal].data_ptr<double>();
+      const int64_t np = static_cast<int64_t>(sn.pattern_set.size());
+      std::vector<const double*> wk(np);
+      for (int64_t k = 0; k < np; k++)
+        wk[k] =
+          dependency_measure_[sn.pattern_set[k]][sn.normal].data_ptr<double>();
+      for (int64_t j = 0; j < p; j++) {
+        const double* y = pv + j * GN;
+        auto slot = [&](int64_t s) { return st + ((K + s) * p + j) * GN; };
+        double* F = slot(sn.slot);
+        for (int64_t i = 0; i < sn.count; i++) {
+          const int64_t q = sn.row0 + i;
+          const int64_t* oi = oidx + q * A;
+          const double* ov = oval + q * A;
+          double t_own = 0.0, t_up = 0.0;
+          for (int64_t a = 0; a < A; a++)
+            t_own += ov[a] * y[oi[a]];
+          const int64_t* ui = uidx ? uidx + q * A : nullptr;
+          const double* uv = uval ? uval + q * A : nullptr;
+          if (ui)
+            for (int64_t a = 0; a < A; a++)
+              t_up += uv[a] * y[ui[a]];
+          const double f = m[i] * t_own;
+          for (int64_t a = 0; a < A; a++)
+            F[oi[a]] += f * ov[a];
+          for (int64_t k = 0; k < np; k++) {
+            const double w = wk[k][i];
+            if (w == 0.0)
+              continue;
+            double* Kc = slot(sn.slot + 1 + 2 * k);
+            double* Kr = slot(sn.slot + 2 + 2 * k);
+            const double cu = w * t_up, co = w * t_own;
+            for (int64_t a = 0; a < A; a++) {
+              Kc[oi[a]] += cu * ov[a];
+              Kr[ui[a]] += co * uv[a];
+            }
+          }
+        }
+      }
+    }
+  }
   // cols[:, k p + j] = [X P]^T stack[k][j]: the new columns of C and S_i,
-  // and (transposed) the new rows of S_i
-  const auto cols = Xall.mm(stack.view({K * p, GN}).t()); // (r1, K p)
+  // (transposed) the new rows of S_i, and the stacked normals' F and K
+  const int64_t Kall = K + face_slots_;
+  const auto cols = Xall.mm(stack.view({Kall * p, GN}).t()); // (r1, Kall p)
   // Sources: X^T s_m per angular moment m (a vector, no rows to border),
   // gathered at the set's groups once per transport solve (the first
   // extension after reset()), so the basis belongs to this solve
@@ -877,6 +993,25 @@ void ProjectedTransport::extend(const torch::Tensor& X)
   }
   source_.resize(num_moments_ * Gc, r1);
   source_.view().index_put_({Slice(), J}, col_P);
+  // Stacked flat normals: F_n symmetric (rows = columns transposed), K_{a,n}
+  // columns K P and rows (K^T P)^T X, written to every set of the pattern
+  for (const auto& sn : stacked_) {
+    const auto n = static_cast<size_t>(sn.normal);
+    const auto col_F = cols.narrow(1, (K + sn.slot) * p, p);
+    outflow_[n].resize(r1, r1);
+    outflow_[n].view().index_put_({Slice(), J}, col_F);
+    outflow_[n].view().index_put_({J, Slice()}, col_F.t());
+    for (int64_t a = 0; a < num_sets_; a++) {
+      const int64_t k = sn.pattern_of_set[a];
+      if (k < 0)
+        continue;
+      inflow_[a][n].resize(r1, r1);
+      inflow_[a][n].view().index_put_(
+        {Slice(), J}, cols.narrow(1, (K + sn.slot + 1 + 2 * k) * p, p));
+      inflow_[a][n].view().index_put_(
+        {J, Slice()}, cols.narrow(1, (K + sn.slot + 2 + 2 * k) * p, p).t());
+    }
+  }
 
   // Faces, first the traces: the new vectors' values at every face's
   // quadrature points, (T_f P)_{g,q} = sum_a R_a(q) P_g[dof(a)], written as
@@ -886,21 +1021,27 @@ void ProjectedTransport::extend(const torch::Tensor& X)
   // Every face integral below is then a dense product over points
   // traces[row, r0 + j] = sum_a value[row, a] * P_j[index[row, a]], written
   // straight into the Growing storage (leading dimension = its capacity)
+  // Only the rows past the stacked normals' (trace_offset_) are stored
   auto write_traces = [&](Growing& traces, const torch::Tensor& index,
                         const torch::Tensor& value) {
-    traces.resize(num_trace_rows_, r1);
+    const int64_t stored = num_trace_rows_ - trace_offset_;
+    traces.resize(stored, r1);
+    if (stored == 0)
+      return;
     double* T = traces.storage.data_ptr<double>();
     const int64_t ld = traces.storage.size(1);
     const int64_t A = value.size(1);
     const int64_t* idx = index.data_ptr<int64_t>();
     const double* val = value.data_ptr<double>();
-    for (int64_t q = 0; q < num_trace_rows_; q++)
+    for (int64_t i = 0; i < stored; i++) {
+      const int64_t q = trace_offset_ + i;
       for (int64_t j = 0; j < p; j++) {
         double t = 0.0;
         for (int64_t a = 0; a < A; a++)
           t += val[q * A + a] * pv[j * GN + idx[q * A + a]];
-        T[q * ld + r0 + j] = t;
+        T[i * ld + r0 + j] = t;
       }
+    }
   };
   write_traces(traces_own_, own_index_, own_value_);
   if (any_internal_)
@@ -918,6 +1059,8 @@ void ProjectedTransport::extend(const torch::Tensor& X)
   // columns are one product [T X]^T [W T P, W_a T^nb P, ...] (the own block
   // read once), and the K rows one product [W_a T P, ...]^T [T^nb X]
   for (size_t n = 0; n < normals_.size(); n++) {
+    if (normal_stacked_[n])
+      continue; // bordered with the volume terms above
     const auto [row0, count] = normal_rows_[n];
     // K_{a,n} only where set a sweeps a face of this normal upwind first
     // (its dependency measure): elsewhere it is zero and never stored
@@ -929,7 +1072,7 @@ void ProjectedTransport::extend(const torch::Tensor& X)
       continue;
     // PX = T [X P] on this normal's rows, PXJ = T P; `sets` the angle sets
     // with at least one DEPENDENCY face of this normal
-    const auto PX = traces_own_.view().narrow(0, row0, count);
+    const auto PX = traces_own_.view().narrow(0, row0 - trace_offset_, count);
     const auto PXJ = PX.narrow(1, r0, p);
     std::vector<int64_t> sets;
     for (int64_t a = 0; a < num_sets_; a++)
@@ -939,7 +1082,7 @@ void ProjectedTransport::extend(const torch::Tensor& X)
     std::vector<torch::Tensor> lhs;
     torch::Tensor NB;
     if (!sets.empty()) {
-      NB = traces_upwind_.view().narrow(0, row0, count);
+      NB = traces_upwind_.view().narrow(0, row0 - trace_offset_, count);
       const auto NBJ = NB.narrow(1, r0, p);
       for (int64_t a : sets) {
         const auto wd = dependency_measure_[a][n].unsqueeze(1);

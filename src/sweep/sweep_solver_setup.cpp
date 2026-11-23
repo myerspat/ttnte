@@ -1034,6 +1034,7 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
     fiber_length_ += patches_[i].disc->num_dofs();
   }
 
+  build_unit_templates();
   scheduler_ = std::make_unique<task::TaskScheduler>(
     std::max<int64_t>(1, config_.num_threads));
   build_dag();

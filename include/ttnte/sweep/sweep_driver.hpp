@@ -210,6 +210,34 @@ private:
   int64_t num_groups_ = 0;
 
   std::vector<PatchState> patches_;
+  /// @brief Unit `local`'s UnitSweep for any angle set, built once in
+  /// setup() (build_unit_templates()) so make_unit() reads one contiguous
+  /// record instead of chasing the patch's tensors, links and neighbors
+  /// (on many small units, e.g. FDG, a one-direction fiber sweep is
+  /// otherwise dominated by those cache misses). `unit` holds the
+  /// set-independent fields, reflective inflow, and per INTERNAL face its
+  /// inflow from the neighbor's current traces (a neighbor swept first);
+  /// a lagged edge reads `previous` instead, and a set with no flow there
+  /// none. `has_*` is false where that buffer does not exist. Raw pointers
+  /// into buffers setup() allocates and never reallocates.
+  struct UnitTemplate {
+    UnitSweep unit;
+    std::array<const double*, MAX_FACES> previous {};
+    std::array<int64_t, MAX_FACES> interface {};
+    std::array<uint8_t, MAX_FACES> is_first {};
+    std::array<uint8_t, MAX_FACES> internal {};
+    std::array<uint8_t, MAX_FACES> has_current {};
+    std::array<uint8_t, MAX_FACES> has_previous {};
+    int64_t num_faces = 0;
+    double* factors = nullptr;
+    int64_t* factor_pivots = nullptr;
+    uint8_t* factor_ready = nullptr;
+  };
+  std::vector<UnitTemplate> unit_templates_;
+  /// Per angle set a topological order of its chunk schedule (a chunk after
+  /// its upstream ones), built on first use by chunk_order(); cleared by
+  /// build_unit_templates() (setup).
+  std::vector<std::vector<size_t>> chunk_orders_;
   /// Per local patch, the lower band (n_P, kd + 1) of its mass matrix,
   /// built on the first sampling_problem() after setup and shared (read only)
   /// by every group set's problem.
@@ -413,6 +441,15 @@ private:
 
   /// @brief Inflow of face `f` of unit `local` for an angle set.
   FaceInflow face_inflow(const AngleSet& set, size_t local, size_t f) const;
+  /// @brief Inflow of INTERNAL face `f` of unit `local` from its neighbor's
+  /// current traces (`current`: the neighbor is swept first) or previous
+  /// ones (a lagged edge).
+  FaceInflow internal_inflow(size_t local, size_t f, bool current) const;
+  /// @brief Build unit_templates_ (end of setup()).
+  void build_unit_templates();
+  /// @return Angle set `set`'s chunks in a topological order of their
+  /// upstream edges (single-threaded fiber sweeps run them in it).
+  const std::vector<size_t>& chunk_order(size_t set);
 
   /// @brief One sweep task: sweep the units of chunk `c` of angle set
   /// `set_index` for group set `group_set`, in upwind order.
@@ -469,8 +506,9 @@ private:
   /// caller).
   UnitSweep make_unit(const AngleSet& set, int64_t local) const;
 
-  /// @brief Point `unit` at patch P's factorization cache, if it has one.
-  static void use_factor_cache(PatchState& P, UnitSweep& unit);
+  /// @brief Point `unit` at unit `local`'s factorization cache, if it has
+  /// one.
+  void use_factor_cache(int64_t local, UnitSweep& unit) const;
 
   /// @return This worker thread's sweep scratch space.
   static SweepWorkspace& workspace()

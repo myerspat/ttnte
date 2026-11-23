@@ -192,8 +192,14 @@ protected:
   std::vector<cad::BSplineBasis> bases_;
   torch::Tensor ctrlpts_;
   double orientation_ = 1.0;
-  /// Raw pointers into the tensors above.
+  /// Raw pointers into the tensors above; the faces' arrays point into
+  /// face_arena_ instead: copies of every face's kernel arrays in one
+  /// contiguous block, so that a sweep of one direction (cold per-unit
+  /// data, e.g. a fiber sweep on many small FDG units) reads a few
+  /// consecutive cache lines per unit instead of ~8 separate allocations
+  /// per face. Shared so copies of the object keep valid views.
   KernelView view_;
+  std::shared_ptr<std::byte[]> face_arena_;
 
   // =================================================================
   // Protected constructors

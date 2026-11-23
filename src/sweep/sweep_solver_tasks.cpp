@@ -35,7 +35,25 @@ FaceInflow SweepSolver::face_inflow(
                                           : set.forward[link.interface];
     if (state == EdgeState::NONE)
       return in;
-    const bool current = state == EdgeState::DEPENDENCY;
+    return internal_inflow(local, f, state == EdgeState::DEPENDENCY);
+  } else if (link.type == physics::BoundaryType::REFLECTIVE) {
+    // Reflected directions belong to other angle sets: lag them
+    in.kind = FaceInflow::Kind::REFLECTIVE;
+    in.trace = P.trace_previous[f].template data_ptr<double>();
+    in.source_face_dofs = P.trace_previous[f].size(2);
+    in.reflected = link.reflected.template data_ptr<int64_t>();
+    in.albedo = link.albedo;
+  }
+  return in;
+}
+
+FaceInflow SweepSolver::internal_inflow(
+  size_t local, size_t f, bool current) const
+{
+  const auto& P = patches_[local];
+  const auto& link = P.links[f];
+  FaceInflow in;
+  {
     const auto& buffer =
       link.remote_rank >= 0
         ? (current ? P.ghost_current[f] : P.ghost_previous[f])
@@ -54,15 +72,85 @@ FaceInflow SweepSolver::face_inflow(
     } else {
       in.trace_map = link.trace_map.template data_ptr<int64_t>();
     }
-  } else if (link.type == physics::BoundaryType::REFLECTIVE) {
-    // Reflected directions belong to other angle sets: lag them
-    in.kind = FaceInflow::Kind::REFLECTIVE;
-    in.trace = P.trace_previous[f].template data_ptr<double>();
-    in.source_face_dofs = P.trace_previous[f].size(2);
-    in.reflected = link.reflected.template data_ptr<int64_t>();
-    in.albedo = link.albedo;
   }
   return in;
+}
+
+const std::vector<size_t>& SweepSolver::chunk_order(size_t set)
+{
+  if (chunk_orders_.size() <= set)
+    chunk_orders_.resize(schedules_.size());
+  auto& order = chunk_orders_[set];
+  const auto& chunks = schedules_[set];
+  if (!order.empty() || chunks.empty())
+    return order;
+  // Kahn: a chunk is ready once every upstream chunk is placed
+  const size_t n = chunks.size();
+  std::vector<int64_t> waiting(n, 0);
+  std::vector<std::vector<size_t>> downstream(n);
+  for (size_t c = 0; c < n; c++)
+    for (int64_t u : chunks[c].upstream) {
+      waiting[c]++;
+      downstream[static_cast<size_t>(u)].push_back(c);
+    }
+  for (size_t c = 0; c < n; c++)
+    if (waiting[c] == 0)
+      order.push_back(c);
+  for (size_t i = 0; i < order.size(); i++)
+    for (size_t c : downstream[order[i]])
+      if (--waiting[c] == 0)
+        order.push_back(c);
+  if (order.size() != n)
+    throw utils::runtime_error(ctx("chunk_order"), "Cyclic chunk schedule");
+  return order;
+}
+
+void SweepSolver::build_unit_templates()
+{
+  chunk_orders_.clear();
+  unit_templates_.assign(patches_.size(), UnitTemplate {});
+  for (size_t local = 0; local < patches_.size(); local++) {
+    auto& P = patches_[local];
+    auto& T = unit_templates_[local];
+    auto& unit = T.unit;
+    unit.disc = P.disc.get();
+    unit.kronecker = P.kronecker.get();
+    unit.extruded = P.extruded.get();
+    unit.iterative = P.iterative.get();
+    unit.sigma_t = P.sigma_t.template data_ptr<double>();
+    unit.source_moments = P.source_moments.template data_ptr<double>();
+    T.num_faces = static_cast<int64_t>(P.links.size());
+    for (size_t f = 0; f < P.links.size(); f++) {
+      const auto& link = P.links[f];
+      unit.trace_out[f] = link.has_buffer
+                            ? P.trace_current[f].template data_ptr<double>()
+                            : nullptr;
+      if (link.type == physics::BoundaryType::INTERNAL) {
+        T.internal[f] = 1;
+        T.interface[f] = link.interface;
+        T.is_first[f] = link.is_first ? 1 : 0;
+        const bool remote = link.remote_rank >= 0;
+        const auto& cur =
+          remote ? P.ghost_current[f]
+                 : patches_[link.neighbor].trace_current[link.neighbor_face];
+        const auto& prev =
+          remote ? P.ghost_previous[f]
+                 : patches_[link.neighbor].trace_previous[link.neighbor_face];
+        if ((T.has_current[f] = cur.defined()))
+          unit.inflow[f] = internal_inflow(local, f, true);
+        if ((T.has_previous[f] = prev.defined()))
+          T.previous[f] = prev.template data_ptr<double>();
+      } else if (link.type == physics::BoundaryType::REFLECTIVE) {
+        // The same for every set (face_inflow())
+        unit.inflow[f] = face_inflow(graph_->angle_sets()[0], local, f);
+      }
+    }
+    if (P.factors.defined()) {
+      T.factors = P.factors.template data_ptr<double>();
+      T.factor_pivots = P.factor_pivots.template data_ptr<int64_t>();
+      T.factor_ready = P.factor_ready.data();
+    }
+  }
 }
 
 SweepBlock SweepSolver::make_block(const std::vector<int64_t>& directions,
@@ -95,30 +183,37 @@ torch::Tensor SweepSolver::sampled_patch_psi(size_t s, size_t local) const
 
 UnitSweep SweepSolver::make_unit(const AngleSet& set, int64_t local) const
 {
-  auto& P = patches_[local];
-  UnitSweep unit;
-  unit.disc = P.disc.get();
-  unit.kronecker = P.kronecker.get();
-  unit.extruded = P.extruded.get();
-  unit.iterative = P.iterative.get();
-  unit.sigma_t = P.sigma_t.template data_ptr<double>();
-  unit.source_moments = P.source_moments.template data_ptr<double>();
-  for (size_t f = 0; f < P.links.size(); f++) {
-    unit.inflow[f] = face_inflow(set, local, f);
-    unit.trace_out[f] = P.links[f].has_buffer
-                          ? P.trace_current[f].template data_ptr<double>()
-                          : nullptr;
+  // From the template: only the INTERNAL faces depend on the set (their
+  // edge state picks the neighbor's current or previous traces, or none)
+  const auto& T = unit_templates_[local];
+  UnitSweep unit = T.unit;
+  for (int64_t f = 0; f < T.num_faces; f++) {
+    if (!T.internal[f])
+      continue;
+    const EdgeState state = T.is_first[f] ? set.backward[T.interface[f]]
+                                          : set.forward[T.interface[f]];
+    if (state == EdgeState::NONE) {
+      unit.inflow[f] = FaceInflow {};
+      continue;
+    }
+    const bool current = state == EdgeState::DEPENDENCY;
+    if (!(current ? T.has_current[f] : T.has_previous[f]))
+      // No such buffer: as before (throws)
+      unit.inflow[f] = face_inflow(set, static_cast<size_t>(local), f);
+    else if (!current)
+      unit.inflow[f].trace = T.previous[f]; // same layout as the current
   }
   return unit;
 }
 
-void SweepSolver::use_factor_cache(PatchState& P, UnitSweep& unit)
+void SweepSolver::use_factor_cache(int64_t local, UnitSweep& unit) const
 {
-  if (!P.factors.defined())
+  const auto& T = unit_templates_[local];
+  if (!T.factors)
     return;
-  unit.factors = P.factors.template data_ptr<double>();
-  unit.factor_pivots = P.factor_pivots.template data_ptr<int64_t>();
-  unit.factor_ready = P.factor_ready.data();
+  unit.factors = T.factors;
+  unit.factor_pivots = T.factor_pivots;
+  unit.factor_ready = T.factor_ready;
 }
 
 void SweepSolver::run_chunk(size_t block_index, size_t group_set, size_t c)
@@ -137,7 +232,7 @@ void SweepSolver::run_chunk(size_t block_index, size_t group_set, size_t c)
     const int64_t N = P.disc->num_dofs();
     auto unit = make_unit(set, local);
     unit.psi = P.psi.defined() ? P.psi.template data_ptr<double>() : nullptr;
-    use_factor_cache(P, unit);
+    use_factor_cache(local, unit);
     moments.assign(static_cast<size_t>(M * ng * N), 0.0);
     unit.moments = moments.data();
 
@@ -164,9 +259,8 @@ void SweepSolver::run_fiber_chunk(size_t t, size_t c, double* out)
   const auto block = make_block(task.directions, task.groups);
 
   for (int64_t local : schedules_[task.set][c].units) {
-    auto& P = patches_[local];
     auto unit = make_unit(set, local);
-    use_factor_cache(P, unit);
+    use_factor_cache(local, unit);
     unit.fibers = out + fiber_offsets_[local];
     unit.fiber_slot = task.slots.data();
     unit.fiber_stride = fiber_length_;
@@ -541,6 +635,30 @@ void SweepSolver::sweep_fibers(
         task.slots.push_back(row + g0);
       fiber_tasks_.push_back(std::move(task));
     }
+  }
+
+  // One thread: no task graph. Each family's chunks in a topological order
+  // of its schedule, then its `done`: the same work per unit in a valid
+  // upwind order (bitwise the same fibers), without building and scheduling
+  // one task per chunk (on many small chunks, e.g. FDG, a sizable part of a
+  // one-direction request)
+  if (config_.num_threads <= 1) {
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t t = 0; t < fiber_tasks_.size(); t++) {
+      for (size_t c : chunk_order(fiber_tasks_[t].set))
+        run_fiber_chunk(t, c, out);
+      if (done) {
+        const auto& task = fiber_tasks_[t];
+        const int64_t ng = static_cast<int64_t>(task.groups.size());
+        for (int64_t slot : task.slots)
+          done(slot, ng);
+      }
+    }
+    dag_nanoseconds_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - t0)
+                          .count();
+    num_fibers_ += offset;
+    return;
   }
 
   // 3. One copy of the angle set's chunk schedule per fiber task (a task

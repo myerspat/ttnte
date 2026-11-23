@@ -2,7 +2,10 @@
 #include "ttnte/linalg/banded_lu.hpp"
 #include "ttnte/math/quadrature_set.hpp"
 #include "ttnte/utils/exception.hpp"
+#include <cstring>
+#include <memory>
 #include <numeric>
+#include <type_traits>
 
 namespace {
 
@@ -425,6 +428,41 @@ void PatchDiscretization::build_view()
     fv.pair_volume_index = face.pair_volume_index.data_ptr<int64_t>();
     view_.max_face_points = std::max(view_.max_face_points, fv.num_points);
     view_.faces.push_back(fv);
+  }
+
+  // Pack the faces' kernel arrays into one block (8-byte entries, face by
+  // face) and repoint the views: the same values, contiguous per unit
+  size_t entries = 0;
+  for (const auto& face : faces_)
+    for (const auto* t : {&face.dofs, &face.normal, &face.weights, &face.pair_q,
+           &face.pair_a, &face.pair_b, &face.pair_val, &face.pair_volume_index})
+      entries += t->defined() ? static_cast<size_t>(t->numel()) : 0;
+  face_arena_ = std::shared_ptr<std::byte[]>(new std::byte[8 * entries]);
+  std::byte* at = face_arena_.get();
+  auto pack = [&at](const auto* src, int64_t n) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
+    static_assert(sizeof(T) == 8);
+    auto* dst = reinterpret_cast<T*>(at);
+    if (n > 0)
+      std::memcpy(dst, src, static_cast<size_t>(n) * 8);
+    at += 8 * n;
+    return static_cast<const T*>(dst);
+  };
+  auto count = [](const torch::Tensor& t) {
+    return t.defined() ? t.numel() : int64_t {0};
+  };
+  for (size_t i = 0; i < faces_.size(); i++) {
+    const auto& face = faces_[i];
+    auto& fv = view_.faces[i];
+    fv.dofs = pack(fv.dofs, count(face.dofs));
+    fv.normal = pack(fv.normal, count(face.normal));
+    fv.weights = pack(fv.weights, count(face.weights));
+    fv.pair_q = pack(fv.pair_q, count(face.pair_q));
+    fv.pair_a = pack(fv.pair_a, count(face.pair_a));
+    fv.pair_b = pack(fv.pair_b, count(face.pair_b));
+    fv.pair_val = pack(fv.pair_val, count(face.pair_val));
+    fv.pair_volume_index =
+      pack(fv.pair_volume_index, count(face.pair_volume_index));
   }
 }
 

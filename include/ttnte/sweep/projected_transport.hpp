@@ -110,6 +110,21 @@ public:
     /// (symmetric: sigma is constant on a unit; blocks whose transfer is
     /// zero everywhere are skipped). Off: extend() costs as before.
     bool scattering = false;
+    /// Flat faces bordered through the volume product (Guo & Peng's sparse
+    /// projection): per normal n, its outflow F_n = T^T W T and inflows
+    /// K_{a,n} = T^T W_a T^nb are applied to the new vectors in full space
+    /// (O(face points), no basis read) and enter the single X^T [stack]
+    /// product with the volume terms, which reads X once for every term.
+    /// The trace path instead reads T X and T^nb X (rows x r each) per new
+    /// vector: with p = 1 the bordering then streams the traces once per
+    /// vector, bandwidth bound where the face points outnumber the dofs
+    /// (FDG: 6x the basis on a Q1 lattice). Normal n takes the stack when
+    /// its slots (1 + 2 x distinct inflow patterns) times the fiber length
+    /// are at most this times its trace rows (a GEMM column against a
+    /// streamed trace row, measured ~16x cheaper per entry); its traces are
+    /// then never stored. 0: every flat normal by traces. Same matrices to
+    /// rounding either way.
+    double flat_stack_ratio = 16.0;
   };
 
 protected:
@@ -154,6 +169,23 @@ protected:
     /// X^nb)_{g,q} (traces_upwind_, zero rows otherwise).
     int64_t row0 = 0;
     int64_t rows = 0;
+  };
+
+  /// @brief A flat normal bordered through the volume stack
+  /// (Options::flat_stack_ratio): its trace rows [row0, row0 + count)
+  /// (absolute, of the gather data), per angle set the index of its
+  /// distinct DEPENDENCY pattern (-1: none), a representative set per
+  /// pattern (its dependency_measure_), and its first slot after the volume
+  /// slots: F_n, then per pattern k the columns K P (slot + 1 + 2k) and
+  /// K^T P for the rows (slot + 2 + 2k). Sets with the same DEPENDENCY
+  /// faces share K_{a,n} (computed once, written to each).
+  struct StackedNormal {
+    int64_t normal = 0;
+    int64_t row0 = 0;
+    int64_t count = 0;
+    std::vector<int64_t> pattern_of_set;
+    std::vector<int64_t> pattern_set;
+    int64_t slot = 0;
   };
 
   /// @brief A curved face projected per sign class (Options::sign_split):
@@ -224,10 +256,12 @@ protected:
   /// The sources at the set's groups, (num_moments, num_groups,
   /// num_space), gathered at the first extend() after reset().
   mutable torch::Tensor source_all_;
-  /// (rows, r) every face's traces (FaceProjection::row0), and how to form
-  /// them from the flattened (num_groups num_space) basis vectors: per row
-  /// the (rows, A) indices and values (zero-padded to the widest face).
-  /// Flat faces come first, grouped by normal, then curved ones.
+  /// (rows - trace_offset_, r) the traces of every face not on a stacked
+  /// normal (FaceProjection::row0 - trace_offset_), and how to form any
+  /// face's from the flattened (num_groups num_space) basis vectors: per
+  /// gather row the (rows, A) indices and values (zero-padded to the widest
+  /// face). Flat faces come first, grouped by normal (stacked normals
+  /// first), then curved ones.
   Growing traces_own_;
   Growing traces_upwind_;
   torch::Tensor own_index_;
@@ -255,6 +289,14 @@ protected:
   std::vector<torch::Tensor> normals_;
   std::vector<Growing> outflow_;
   std::vector<std::vector<Growing>> inflow_;
+  /// Flat normals bordered through the volume stack, whether each normal
+  /// is, and the stack slots they take. Their faces' rows come first in the
+  /// gather data and are not stored in the traces: traces_own_ /
+  /// traces_upwind_ row i is gather row trace_offset_ + i.
+  std::vector<StackedNormal> stacked_;
+  std::vector<uint8_t> normal_stacked_;
+  int64_t face_slots_ = 0;
+  int64_t trace_offset_ = 0;
   /// Curved faces (indices into faces_); those projected per sign class,
   /// with the capacity of their matrices; the others (indices into faces_),
   /// and per direction their cached projection D_d (bordered up to its own
@@ -362,12 +404,12 @@ protected:
   /// @return (basis_groups Qf, r) a face's own traces (rows g * Qf + q).
   torch::Tensor face_own(const FaceProjection& fp) const
   {
-    return traces_own_.view().narrow(0, fp.row0, fp.rows);
+    return traces_own_.view().narrow(0, fp.row0 - trace_offset_, fp.rows);
   }
   /// @return (basis_groups Qf, r) an INTERNAL face's upwind traces.
   torch::Tensor face_upwind(const FaceProjection& fp) const
   {
-    return traces_upwind_.view().narrow(0, fp.row0, fp.rows);
+    return traces_upwind_.view().narrow(0, fp.row0 - trace_offset_, fp.rows);
   }
 
 public:

@@ -81,6 +81,60 @@ def test_cartesian_flat_faces(num_dim, reflective):
     assert (normals, curved) == (2 * num_dim, 0)
 
 
+STACK = [float("inf"), 0.0]
+
+
+@pytest.mark.parametrize("ratio", STACK, ids=["stacked", "traces"])
+@pytest.mark.parametrize(
+    "build, num_dim, n",
+    [
+        (lambda: boxes(2, G, False), 2, 2),
+        (lambda: boxes(2, G, True), 2, 2),
+        (lambda: boxes(3, G, True), 3, 2),
+        (lambda: BUILDERS[2](G, True), 2, 2),
+        (lambda: quarter_circle(G, True, split=True), 2, 4),
+    ],
+    ids=["boxes-2d", "boxes-2d-reflective", "boxes-3d", "quarter-circle", "cycles"],
+)
+def test_flat_stack_is_exact(build, num_dim, n, ratio):
+    """Every flat normal bordered with the volume terms (flat_stack_ratio=inf), or every
+    one by its traces (0): both exact, on Cartesian, curved (flat and curved faces
+    mixed) and cycle-broken meshes."""
+    mesh, xs = build()
+    sw = mid_solve(mesh, xs, num_dim, n=n)
+    normals, _ = _check_exact(sw, list(range(G)), flat_stack_ratio=ratio)
+    assert normals > 0
+
+
+@pytest.mark.parametrize("spatial_basis", [False, True])
+@pytest.mark.parametrize(
+    "build, num_dim",
+    [(lambda: boxes(2, G, True), 2), (lambda: BUILDERS[2](G, True), 2)],
+    ids=["boxes-2d", "quarter-circle"],
+)
+def test_flat_stack_matches_traces(build, num_dim, spatial_basis):
+    """The stacked and trace paths give the same reduced systems to rounding, bordered
+    chunk by chunk with assembly in between and after a reset() (stale storage), with
+    direction or pair sampling."""
+    mesh, xs = build()
+    sw = mid_solve(mesh, xs, num_dim)
+    groups = list(range(G))
+    X = mixed_basis(sw, groups, rank=6)
+    old = mixed_basis(sw, groups, rank=7, seed=3)
+    units = list(range(sw.ordinates.shape[0]))
+    if spatial_basis:
+        X = X.reshape(-1, 1, X.shape[-1])[:6]
+        old = old.reshape(-1, 1, old.shape[-1])[:7]
+        units = [d * G + g for d in units for g in groups]
+    kw = dict(
+        assemble_each=True, previous=[old[:3], old[3:]], spatial_basis=spatial_basis
+    )
+    chunks = [X[:1], X[1:3], X[3:4], X[4:]]
+    A1, b1, *_ = sw.projected_system(units, chunks, flat_stack_ratio=float("inf"), **kw)
+    A2, b2, *_ = sw.projected_system(units, chunks, flat_stack_ratio=0.0, **kw)
+    assert rel(A1, A2) < 1e-13 and torch.equal(b1, b2)
+
+
 @pytest.mark.parametrize(
     "surfaces, num_dim",
     [

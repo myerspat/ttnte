@@ -104,7 +104,7 @@ static void register_SweepDriver_impl(
         bool flat_faces, bool assemble_each,
         const std::vector<torch::Tensor>& previous, bool implicit_lagged,
         bool sign_split, int64_t max_face_classes, double max_class_ratio,
-        bool spatial_basis) {
+        bool spatial_basis, double flat_stack_ratio) {
         using ttnte::sweep::ProjectedTransport;
         auto pt = ProjectedTransport::create(self, group_set,
           ProjectedTransport::Options {.flat_faces = flat_faces,
@@ -112,7 +112,8 @@ static void register_SweepDriver_impl(
             .sign_split = sign_split,
             .max_face_classes = max_face_classes,
             .max_class_ratio = max_class_ratio,
-            .spatial_basis = spatial_basis});
+            .spatial_basis = spatial_basis,
+            .flat_stack_ratio = flat_stack_ratio});
         // An earlier basis, every direction assembled on it, then dropped:
         // what a sampler does between transport solves
         if (!previous.empty()) {
@@ -150,13 +151,15 @@ static void register_SweepDriver_impl(
       "sign_split / max_face_classes / max_class_ratio: curved faces per "
       "sign class (the last returned value: classes per curved face, -1 per "
       "direction); spatial_basis: pair sampling, `directions` are then units "
-      "d |set| + g and the chunks (p, 1, fiber_length) (testing aid).",
+      "d |set| + g and the chunks (p, 1, fiber_length); flat_stack_ratio: "
+      "flat normals bordered with the volume terms where cheaper (0: every "
+      "flat normal by its traces; inf: every one stacked) (testing aid).",
       py::arg("directions"), py::arg("chunks"), py::arg("group_set") = 0,
       py::arg("flat_faces") = true, py::arg("assemble_each") = false,
       py::arg("previous") = std::vector<torch::Tensor> {},
       py::arg("implicit_lagged") = false, py::arg("sign_split") = true,
       py::arg("max_face_classes") = 64, py::arg("max_class_ratio") = 1.0,
-      py::arg("spatial_basis") = false)
+      py::arg("spatial_basis") = false, py::arg("flat_stack_ratio") = 16.0)
     .def(
       "buffered_projection",
       [](const SweepDriver& self, const std::vector<int64_t>& directions,
