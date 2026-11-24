@@ -397,6 +397,9 @@ public:
   torch::Tensor evaluate(const std::vector<int64_t>& directions,
     const std::vector<int64_t>& groups,
     const std::vector<int64_t>& space) const override final;
+  /// @return The held TT as a laid-out State: the unweighted cores in the
+  /// solver layout (space merged, the whole fiber).
+  linalg::State flux_state() const override final;
   /// @return The TT of patch `p` in the configured layout (x/y/z split as
   /// requested), rounded at the tolerance: cores (r_l, n_k, r_r), n_k the
   /// product of the core's index sizes. The rounding acts on the unweighted

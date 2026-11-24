@@ -334,6 +334,27 @@ std::vector<int64_t> LayoutCross::ranks() const
 }
 
 // =================================================================
+// The held TT as a State
+
+linalg::State LayoutCross::flux_state() const
+{
+  if (!has_tt())
+    throw utils::runtime_error(ctx("flux_state"),
+      "No TT held: run() first, or set keep_angular_flux to keep it after a "
+      "solve");
+  // The cores are (r_l, m, r_r), m the core's indices in layout order (the
+  // first slowest, core_modes_): the engine's (r_l, m, 1, r_r) is a view
+  linalg::TTEngine::Tensors cores;
+  for (const auto& c : cores_)
+    cores.push_back(c.reshape({c.size(0), c.size(1), 1, c.size(2)}));
+  auto layout = layout_.with_sizes({{tensor::Dimension::POLAR, size_[MU]},
+    {tensor::Dimension::AZIMUTHAL, size_[GA]},
+    {tensor::Dimension::SPACE, size_[S]},
+    {tensor::Dimension::ENERGY, size_[E]}});
+  return linalg::State(linalg::TTEngine(cores), std::move(layout));
+}
+
+// =================================================================
 // Per-patch TTs
 
 std::vector<torch::Tensor> LayoutCross::patch_tt(size_t p) const

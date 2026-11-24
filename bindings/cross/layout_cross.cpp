@@ -44,6 +44,8 @@ void register_LayoutCross(py::module_& m)
     "oracle `sweep(blocks)` is a Python callable taking a list of "
     "(directions, groups) and returning a (num_fibers, num_space) tensor, "
     "block by block, direction-major then group.")
+    .def("flux_state", &LayoutCross::flux_state,
+      "The held TT as a laid-out State (solver layout, space merged).")
     .def(py::init([](int64_t num_dim, int64_t num_polar, int64_t num_azimuthal,
                     int64_t num_groups, int64_t num_space,
                     torch::Tensor weights, torch::Tensor harmonics,

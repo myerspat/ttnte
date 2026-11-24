@@ -317,6 +317,13 @@ public:
   // =================================================================
   // Public getters
   double tolerance() const noexcept override final { return config_.tol; }
+  /// @return The held flux as a two-core State, C and X: layout
+  /// polar[,azimuthal]|energy,space (directions; X carries the groups) or
+  /// polar[,azimuthal],energy|space (pairs, u = d G + g). Always the
+  /// eps_SVD-rounded flux (GalerkinConfig::svd_tol): if compress() has not
+  /// cut it already, the cut factors are formed here (the held flux is
+  /// left as it is).
+  linalg::State flux_state() const override final;
   bool holds_flux() const noexcept override final
   {
     return coefficients_.defined();

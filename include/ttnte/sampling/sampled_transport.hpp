@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ttnte/linalg/state.hpp"
 #include "ttnte/sampling/fiber_store.hpp"
 #include "ttnte/sampling/run_record.hpp"
 #include <cstdint>
@@ -50,6 +51,14 @@ public:
     const std::vector<int64_t>& space) const = 0;
   /// @brief Drop the low-rank flux of the last run.
   virtual void release() = 0;
+  /// @return The held flux of the last run in the sampler's own low-rank
+  /// form, as a laid-out State over the set's groups (energy, size G) and
+  /// the whole fiber (space, every patch concatenated; directions polar
+  /// major, d = polar * num_azimuthal + azimuthal): no arithmetic beyond
+  /// what the sampler keeps as its flux. Its dense values are evaluate()'s
+  /// at every (direction, group, space) (Galerkin: after its eps_SVD cut).
+  /// @throws std::runtime_error If no flux is held.
+  virtual linalg::State flux_state() const = 0;
   /// @brief Compress the held flux once the caller has read what the
   /// iteration needs from it (moments, lagged traces), before it is stored
   /// or kept as the angular flux. Default: nothing.

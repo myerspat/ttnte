@@ -585,6 +585,54 @@ void GreedyGalerkin::truncate(bool replace)
              .contiguous();
 }
 
+linalg::State GreedyGalerkin::flux_state() const
+{
+  if (!holds_flux())
+    throw utils::runtime_error(ctx("flux_state"), "No flux held (run first)");
+  using tensor::Dimension;
+  using tensor::Index;
+  const auto& P = store_->problem();
+  // Directions polar major: one merged index of polar (and azimuthal)
+  tensor::Layout::Core angles {Index::polar(P.num_polar)};
+  if (P.num_dim >= 2)
+    angles.push_back(Index::azimuthal(P.num_azimuthal));
+  auto first = angles, second = tensor::Layout::Core {};
+  if (pairs()) {
+    first.push_back(Index::energy(num_groups_));
+    second.push_back(Index::space(num_space_));
+  } else {
+    second.push_back(Index::energy(num_groups_));
+    second.push_back(Index::space(num_space_));
+  }
+  tensor::Layout layout({first, second});
+  const int64_t m0 = layout.core_size(0), m1 = layout.core_size(1);
+
+  auto C = coefficients_;
+  auto X = basis_;
+  const int64_t r = C.size(1);
+  // The eps_SVD cut (the paper's V(n), S(n) after convergence), unless
+  // compress() already applied it (it then left the untruncated moments in
+  // moments_); DEIM-stage fluxes are not on an orthonormal basis: as held
+  if (r > 0 && config_.svd_tol > 0.0 && run_stage_ == RunStage::GREEDY &&
+      !moments_.defined()) {
+    linalg::lapack::SingleThreaded single;
+    const auto a = unit_weights_.unsqueeze(1);
+    const auto [Pm, s, Vh, k] = svd_cut(C * a);
+    C = Pm.narrow(1, 0, k) * s.narrow(0, 0, k).unsqueeze(0) / a;
+    X = Vh.narrow(0, 0, k).mm(X.reshape({r, -1}));
+  }
+  const int64_t k = C.size(1);
+  linalg::TTEngine::Tensors cores;
+  if (k == 0) {
+    cores.push_back(torch::zeros({1, m0, 1, 1}, F64));
+    cores.push_back(torch::zeros({1, m1, 1, 1}, F64));
+  } else {
+    cores.push_back(C.contiguous().reshape({1, m0, 1, k}));
+    cores.push_back(X.contiguous().reshape({k, m1, 1, 1}));
+  }
+  return linalg::State(linalg::TTEngine(cores), std::move(layout));
+}
+
 void GreedyGalerkin::keep_basis()
 {
   carry_coefficients_ = torch::Tensor();

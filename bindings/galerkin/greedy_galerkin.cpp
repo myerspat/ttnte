@@ -82,6 +82,8 @@ void register_GreedyGalerkin(py::module_& m)
   // solver's projected transport operator
   py::class_<GreedyGalerkin, GreedyGalerkin::Ptr>(m, "GreedyGalerkin")
     .def("run", &GreedyGalerkin::run)
+    .def("flux_state", &GreedyGalerkin::flux_state,
+      "The held flux as a laid-out two-core State (C, X), eps_SVD-rounded.")
     .def("restart", &GreedyGalerkin::restart,
       "Start a new sequence of runs as a newly built sampler would (what a "
       "new solve does): no stage, reference, carried basis or random state "
