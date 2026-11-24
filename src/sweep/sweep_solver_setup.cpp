@@ -343,6 +343,7 @@ std::vector<int> SweepSolver::partition(const std::vector<PatchState>& nodes)
 void SweepSolver::build_dag()
 {
   dags_.clear();
+  serial_dags_.clear();
   schedules_.clear();
   task_of_unit_.clear();
   recvs_.clear();

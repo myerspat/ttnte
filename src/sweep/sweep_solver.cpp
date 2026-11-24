@@ -198,6 +198,9 @@ void SweepSolver::outer_iterations(double k_tol)
     }
   }
   num_iterations_ = std::min<int64_t>(it, config_.max_iter);
+  // Before certify(): its exact solve overwrites the stored angular flux.
+  // Part of the solve: the result the caller asked for
+  solve_seconds_ += store_sampled_angular_flux();
   if (config_.certify && sampled_transport()) {
     certify();
     if (verbose) {

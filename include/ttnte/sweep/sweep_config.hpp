@@ -224,6 +224,14 @@ struct SweepConfig {
   /// (keep_angular_flux) is the one from before it, so get_angular_flux()
   /// from it differs from the certified moments by the certification error.
   bool certify = false;
+  /// One thread and no cross-rank traces: run the full sweep's chunks in a
+  /// fixed order (one task) instead of through the task graph, so the
+  /// moments are added in a fixed order and the sweep is reproducible
+  /// bitwise run to run. Under the graph the order follows task completion,
+  /// which on a loaded machine varies (~1e-16 relative: round-off, either
+  /// result equally valid). Costs ~6 % on the FDG lattice (k = 4: 15.4 s
+  /// against 14.5 s), so off by default; on for bitwise-identical reruns.
+  bool reproducible = false;
 };
 
 } // namespace ttnte::sweep

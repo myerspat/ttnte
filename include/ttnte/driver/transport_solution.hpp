@@ -11,6 +11,7 @@
 #include "ttnte/physics/dg_first_order_transport_assembler.hpp"
 #include "ttnte/physics/dg_first_order_transport_backends.hpp"
 #include "ttnte/physics/particle_balance.hpp"
+#include "ttnte/tensor/layout.hpp"
 #include "ttnte/utils/exception.hpp"
 #include "ttnte/utils/label.hpp"
 #include "ttnte/xs/server.hpp"
@@ -21,18 +22,50 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 namespace ttnte::driver {
 
-/// @brief A distributed, per-patch linalg::State container -- keyed by GID,
-/// holding only this rank's own local patches -- with the machinery to
-/// post-process a solved TransportDriver result. This class does not know
-/// what physical quantity it holds: the raw angular flux
-/// (TransportDriver::get_solution()) and any derived field (e.g. scalar flux
-/// via compute_scalar_flux()) are both just a TransportSolution holding a
-/// different State per patch.
+// Compile-time settings (CMake: TTNTE_CANONICAL_TT_EPS,
+// TTNTE_ERROR_DIFFERENCE_EPS); the defaults apply outside the CMake build
+#ifndef TTNTE_CANONICAL_TT_EPS
+#define TTNTE_CANONICAL_TT_EPS 1e-14
+#endif
+#ifndef TTNTE_ERROR_DIFFERENCE_EPS
+#define TTNTE_ERROR_DIFFERENCE_EPS 1e-14
+#endif
+
+/// Tolerance of the TT-SVD that converts a laid-out TT field to the fixed
+/// per-patch order (TransportSolution::get_canonical_field()): effectively
+/// exact, as the sweep solver's former dense-to-TT conversion.
+inline constexpr double CANONICAL_TT_EPS = TTNTE_CANONICAL_TT_EPS;
+
+/// Relative TT-rounding tolerance of the difference of two fields in
+/// TransportSolution's error norms (relative to the difference's own norm).
+inline constexpr double ERROR_DIFFERENCE_EPS = TTNTE_ERROR_DIFFERENCE_EPS;
+
+/// @brief A distributed linalg::State container for this rank's own local
+/// patches, with the machinery to post-process a solved result. This class
+/// does not know what physical quantity it holds: the raw angular flux and
+/// any derived field (e.g. scalar flux via compute_scalar_flux()) are both
+/// just a TransportSolution.
+///
+/// Two storage modes:
+///   - per patch (add_local_patch()): one State per GID. A State without a
+///     layout is in ttnte's fixed order (polar[, azimuthal], x[, y, z],
+///     energy, one index per core), as AMEn produces it; a State with a
+///     layout may order and group its indices any way.
+///   - global (set_global_field()): one laid-out State over every local
+///     patch, whose `space` index runs through the patches' dofs one after
+///     the other (each patch's control points, row-major), as the sweep
+///     solvers' low-rank fluxes are held. Patches are views of it
+///     (get_local_field()), never split out unless asked.
+/// Scalar flux and group selection work in any layout (and keep a global
+/// field global). The error norms, balances and field evaluation work patch
+/// by patch on get_canonical_field(): a laid-out field is converted to the
+/// fixed order first (post-processing, not part of any solve).
 template<typename BlockType>
 class TransportSolution {
 public:
@@ -81,8 +114,14 @@ private:
   std::vector<int> inner_outer_iter_;
   std::vector<double> inner_schwarz_error_;
   /// GID -> this rank's local field. Only contains entries for GIDs local to
-  /// this rank.
+  /// this rank. Empty in global mode.
   std::unordered_map<int64_t, linalg::State> local_fields_;
+  /// Global mode: one laid-out State over every local patch (undefined in
+  /// per-patch mode).
+  linalg::State global_field_;
+  /// Global mode: GID -> (first dof, number of dofs) along global_field_'s
+  /// `space` index.
+  std::unordered_map<int64_t, std::pair<int64_t, int64_t>> global_space_;
   /// The angular quadrature set used to assemble the originating solve, for
   /// compute_scalar_flux(). Null if unavailable (e.g. assemble() was never
   /// called with a quadrature set).
@@ -114,6 +153,69 @@ private:
   [[nodiscard]] std::string error_context(const std::string& func_name) const
   {
     return "ttnte::driver::TransportSolution::" + func_name;
+  }
+
+  /// @return A new, empty TransportSolution with this one's metadata
+  /// (mesh, quadrature, cross sections, k, iteration history).
+  Ptr derived(bool has_angular_dependence) const
+  {
+    // As before: derived solutions use the world communicator (not
+    // copyable, so not comm_)
+    auto result = create(parallel::Communicator::world(), mesh_, angular_qset_,
+      xs_server_, config_, k_eff_, has_angular_dependence);
+    result->num_outer_iterations_ = num_outer_iterations_;
+    result->total_inner_iterations_ = total_inner_iterations_;
+    result->outer_k_ = outer_k_;
+    result->outer_k_error_ = outer_k_error_;
+    result->outer_flux_error_ = outer_flux_error_;
+    result->inner_outer_iter_ = inner_outer_iter_;
+    result->inner_schwarz_error_ = inner_schwarz_error_;
+    return result;
+  }
+
+  /// @return This rank's mesh block of `gid`.
+  /// @throws ttnte::utils::runtime_error If there is none.
+  typename Mesh::BlockTypePtr local_block(int64_t gid) const
+  {
+    for (const auto& b : mesh_->get_blocks())
+      if (b->get_gid() == gid)
+        return b;
+    throw utils::runtime_error(*this, error_context("local_block"),
+      "No local mesh block found for GID " + std::to_string(gid));
+  }
+
+  /// @return A laid-out field reduced to its 0th angular moment: its
+  /// polar (and azimuthal) indices contracted with the quadrature weights
+  /// (polar-major, as the directions are ordered). Exact, no rounding.
+  linalg::State scalar_flux_of(const linalg::State& field) const
+  {
+    using tensor::Dimension;
+    const auto& layout = *field.get_layout();
+    if (!layout.contains(Dimension::POLAR)) {
+      throw utils::runtime_error(*this, error_context("compute_scalar_flux"),
+        "Layout " + layout.to_string() + " has no angular index");
+    }
+    std::vector<Dimension> dims {Dimension::POLAR};
+    std::vector<int64_t> sizes {0};
+    for (const auto& idx : layout.indices()) {
+      if (idx.dimension() == Dimension::POLAR)
+        sizes[0] = idx.size();
+      if (idx.dimension() == Dimension::AZIMUTHAL) {
+        dims.push_back(Dimension::AZIMUTHAL);
+        sizes.push_back(idx.size());
+      }
+    }
+    auto weights = angular_qset_->get_weights();
+    int64_t n = 1;
+    for (int64_t size : sizes)
+      n *= size;
+    if (weights.numel() != n) {
+      throw utils::runtime_error(*this, error_context("compute_scalar_flux"),
+        "The quadrature has " + std::to_string(weights.numel()) +
+          " directions, layout " + layout.to_string() + " " +
+          std::to_string(n));
+    }
+    return field.contract(dims, weights.reshape(sizes));
   }
 
   /// @brief Recompute the shared spatial DOF-to-quadrature-point evaluation
@@ -579,10 +681,60 @@ public:
 
   /// @brief Add one of this rank's own local patches' field.
   /// @param gid Global ID of the mesh block this field belongs to.
-  /// @param field The field for this patch (e.g. the solved angular flux).
+  /// @param field The field for this patch (e.g. the solved angular flux),
+  /// in ttnte's fixed order or with a layout.
+  /// @throws ttnte::utils::runtime_error If the solution holds a global
+  /// field.
   void add_local_patch(int64_t gid, linalg::State field)
   {
+    if (global_field_.defined()) {
+      throw utils::runtime_error(*this, error_context("add_local_patch"),
+        "This solution holds a global field");
+    }
     local_fields_[gid] = std::move(field);
+  }
+
+  /// @brief Hold one laid-out field over every local patch (global mode),
+  /// replacing any per-patch fields.
+  /// @param field A State whose layout has a `space` index.
+  /// @param ranges (GID, first dof, number of dofs) of every local patch
+  /// along `space`; the ranges must not overlap. Each patch's dofs are its
+  /// control points, row-major.
+  /// @throws ttnte::utils::runtime_error If the field has no layout or no
+  /// `space` index, or a range is out of bounds or overlaps another.
+  void set_global_field(linalg::State field,
+    const std::vector<std::tuple<int64_t, int64_t, int64_t>>& ranges)
+  {
+    const auto& layout = field.get_layout();
+    if (!layout.has_value() || !layout->contains(tensor::Dimension::SPACE)) {
+      throw utils::runtime_error(*this, error_context("set_global_field"),
+        "A global field needs a layout with a `space` index");
+    }
+    int64_t space = 0;
+    for (const auto& idx : layout->indices())
+      if (idx.dimension() == tensor::Dimension::SPACE)
+        space = idx.size();
+    std::vector<std::pair<int64_t, int64_t>> sorted;
+    std::unordered_map<int64_t, std::pair<int64_t, int64_t>> by_gid;
+    for (const auto& [gid, first, count] : ranges) {
+      if (first < 0 || count < 1 || first + count > space ||
+          !by_gid.emplace(gid, std::make_pair(first, count)).second) {
+        throw utils::runtime_error(*this, error_context("set_global_field"),
+          "Bad or repeated range for GID " + std::to_string(gid) + " in a " +
+            "`space` index of size " + std::to_string(space));
+      }
+      sorted.emplace_back(first, count);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 1; i < sorted.size(); i++) {
+      if (sorted[i].first < sorted[i - 1].first + sorted[i - 1].second) {
+        throw utils::runtime_error(*this, error_context("set_global_field"),
+          "The patches' `space` ranges overlap");
+      }
+    }
+    local_fields_.clear();
+    global_field_ = std::move(field);
+    global_space_ = std::move(by_gid);
   }
 
   /// @brief Set the outer/inner iteration counts from the originating
@@ -623,11 +775,14 @@ public:
   }
 
   /// @brief Reduce every local field to its scalar flux (0th angular moment)
-  /// via angular_qset_->integrate(). Returns a NEW TransportSolution holding
-  /// the result -- this instance is untouched. k_eff/gid2rank/angular_qset/
-  /// mesh carry over unchanged.
-  /// @param eps TT-rounding tolerance applied after the contraction.
-  /// @param max_rank TT-rounding max rank applied after the contraction.
+  /// via angular_qset_->integrate() (fixed-order fields) or a contraction of
+  /// the angular indices (laid-out fields, global ones staying global).
+  /// Returns a NEW TransportSolution holding the result -- this instance is
+  /// untouched. k_eff/gid2rank/angular_qset/mesh carry over unchanged.
+  /// @param eps TT-rounding tolerance applied after the contraction
+  /// (fixed-order fields only: a laid-out contraction is exact and keeps the
+  /// field's ranks).
+  /// @param max_rank TT-rounding max rank, paired with `eps`.
   /// @throws ttnte::utils::runtime_error If no angular quadrature set is
   /// available (e.g. assemble() was never called on the originating driver).
   Ptr compute_scalar_flux(double eps = 1e-10,
@@ -639,25 +794,25 @@ public:
         "the originating driver?");
     }
 
-    auto result = create(parallel::Communicator::world(), mesh_, angular_qset_,
-      xs_server_, config_, k_eff_, /*has_angular_dependence=*/false);
-    result->num_outer_iterations_ = num_outer_iterations_;
-    result->total_inner_iterations_ = total_inner_iterations_;
-    result->outer_k_ = outer_k_;
-    result->outer_k_error_ = outer_k_error_;
-    result->outer_flux_error_ = outer_flux_error_;
-    result->inner_outer_iter_ = inner_outer_iter_;
-    result->inner_schwarz_error_ = inner_schwarz_error_;
+    auto result = derived(/*has_angular_dependence=*/false);
+    if (global_field_.defined()) {
+      // A global field stays global: one contraction for every patch
+      result->global_field_ = scalar_flux_of(global_field_);
+      result->global_space_ = global_space_;
+      return result;
+    }
     for (const auto& [gid, field] : local_fields_) {
       result->local_fields_[gid] =
-        angular_qset_->integrate(field, eps, max_rank);
+        field.get_layout().has_value()
+          ? scalar_flux_of(field)
+          : angular_qset_->integrate(field, eps, max_rank);
     }
     return result;
   }
 
   /// @brief Select a single energy group, narrowing every local field's
-  /// energy axis (always the last core, regardless of whether angular
-  /// dependence has been reduced) down to size 1. Returns a NEW
+  /// energy axis (the last core of a fixed-order field, wherever the layout
+  /// puts it otherwise) down to size 1. Returns a NEW
   /// TransportSolution holding the result -- this instance is untouched.
   /// k_eff/gid2rank/angular_qset/mesh/has_angular_dependence carry over
   /// unchanged. Works equally on the raw angular flux or an
@@ -668,17 +823,20 @@ public:
   /// of this rank's own local fields.
   Ptr select_group(int64_t group) const
   {
-    auto result = create(parallel::Communicator::world(), mesh_, angular_qset_,
-      xs_server_, config_, k_eff_, has_angular_dependence_);
-    result->num_outer_iterations_ = num_outer_iterations_;
-    result->total_inner_iterations_ = total_inner_iterations_;
-    result->outer_k_ = outer_k_;
-    result->outer_k_error_ = outer_k_error_;
-    result->outer_flux_error_ = outer_flux_error_;
-    result->inner_outer_iter_ = inner_outer_iter_;
-    result->inner_schwarz_error_ = inner_schwarz_error_;
+    auto result = derived(has_angular_dependence_);
+    if (global_field_.defined()) {
+      result->global_field_ =
+        global_field_.narrow(tensor::Dimension::ENERGY, group, 1);
+      result->global_space_ = global_space_;
+      return result;
+    }
 
     for (const auto& [gid, field] : local_fields_) {
+      if (field.get_layout().has_value()) {
+        result->local_fields_[gid] =
+          field.narrow(tensor::Dimension::ENERGY, group, 1);
+        continue;
+      }
       c10::SmallVector<int64_t, 6> m_modes =
         std::visit([](const auto& engine) { return engine.get_m_modes(); },
           field.get_variant());
@@ -703,11 +861,10 @@ public:
   /// @throws ttnte::utils::runtime_error If no reference field, or no local
   /// mesh block on either side, is found for `gid`.
   std::tuple<typename Mesh::BlockTypePtr, typename Mesh::BlockTypePtr,
-    const linalg::State*>
+    linalg::State>
   find_error_inputs(int64_t gid, const TransportSolution& reference) const
   {
-    auto ref_it = reference.local_fields_.find(gid);
-    if (ref_it == reference.local_fields_.end()) {
+    if (!reference.has_local_field(gid)) {
       throw utils::runtime_error(*this, error_context("find_error_inputs"),
         "No reference field found for local GID " + std::to_string(gid) +
           " -- the reference TransportSolution must be distributed so that "
@@ -738,7 +895,7 @@ public:
         "No reference mesh block found for GID " + std::to_string(gid));
     }
 
-    return {block, ref_block, &ref_it->second};
+    return {block, ref_block, reference.get_canonical_field(gid)};
   }
 
   /// @brief Per-energy-group squared numerator (weighted sum of squared
@@ -775,9 +932,10 @@ public:
     auto [eval_op, ref_eval_op, weight_op, num_groups] = std::visit(
       [&](const auto& engine) -> std::tuple<linalg::Operator, linalg::Operator,
                                 linalg::Operator, int64_t> {
-        using EngineType = std::decay_t<decltype(engine)>;
-
-        if constexpr (std::is_same_v<EngineType, linalg::TTEngine>) {
+        // Only the mode sizes, device and dtype are read: a TT and a dense
+        // field (DenseEngine; mv() applies the TT operators to it exactly)
+        // are handled alike
+        {
           const auto& m_modes = engine.get_m_modes();
           int64_t num_groups = m_modes.back();
           auto device = engine.get_device();
@@ -846,9 +1004,6 @@ public:
             linalg::Operator(linalg::TTEngine(weight_cores));
 
           return {eval_op, ref_eval_op, weight_op, num_groups};
-        } else {
-          throw utils::runtime_error(*this, error_context("compute_errors"),
-            "This State format is not supported yet");
         }
       },
       field.get_variant());
@@ -861,7 +1016,14 @@ public:
     // needs to be inside the visit above.
     linalg::State at_quad_field = linalg::mv(eval_op, field);
     linalg::State at_quad_ref = linalg::mv(ref_eval_op, ref_field);
-    linalg::State diff = at_quad_field - at_quad_ref;
+    // Round the difference before squaring it. Unrounded, the TT of
+    // diff * diff is that of a^2 - 2ab + b^2, and contracting it sums terms of
+    // size ||a||^2 that cancel: an absolute error ~eps ||a||^2, so the relative
+    // error norm could not resolve below ~sqrt(eps) (~1e-8; a field against
+    // itself gave 3e-9). Rounding orthogonalizes the difference itself, so its
+    // square sums only terms of its own size
+    linalg::State diff =
+      (at_quad_field - at_quad_ref).round(ERROR_DIFFERENCE_EPS);
     linalg::State sq_diff = diff * diff;
     linalg::State sq_ref = at_quad_ref * at_quad_ref;
 
@@ -906,10 +1068,10 @@ public:
     }
 
     std::unordered_map<int64_t, torch::Tensor> result;
-    for (const auto& [gid, field] : local_fields_) {
+    for (int64_t gid : local_gids()) {
       auto [block, ref_block, ref_field] = find_error_inputs(gid, reference);
-      auto [numerator, denominator] =
-        compute_error_terms(block, ref_block, field, *ref_field);
+      auto [numerator, denominator] = compute_error_terms(
+        block, ref_block, get_canonical_field(gid), ref_field);
       result[gid] = (numerator / denominator).sqrt();
     }
     return result;
@@ -946,10 +1108,10 @@ public:
     torch::Tensor local_numerator, local_denominator;
     int64_t local_num_groups = 0;
 
-    for (const auto& [gid, field] : local_fields_) {
+    for (int64_t gid : local_gids()) {
       auto [block, ref_block, ref_field] = find_error_inputs(gid, reference);
-      auto [numerator, denominator] =
-        compute_error_terms(block, ref_block, field, *ref_field);
+      auto [numerator, denominator] = compute_error_terms(
+        block, ref_block, get_canonical_field(gid), ref_field);
 
       if (local_num_groups == 0) {
         local_numerator = numerator.clone();
@@ -1128,17 +1290,10 @@ public:
 
     // -- Determine num_groups (even if this rank owns zero local patches).
     int64_t local_num_groups = 0;
-    if (!local_fields_.empty()) {
-      const auto& [any_gid, any_field] = *local_fields_.begin();
-      typename Mesh::BlockTypePtr any_block;
-      for (const auto& b : mesh_->get_blocks()) {
-        if (b->get_gid() == any_gid) {
-          any_block = b;
-          break;
-        }
-      }
-      torch::Tensor dense = any_field.to_dense();
-      local_num_groups = dense.size(any_block->get_ndim());
+    const auto gids = local_gids();
+    if (!gids.empty()) {
+      torch::Tensor dense = get_canonical_field(gids.front()).to_dense();
+      local_num_groups = dense.size(local_block(gids.front())->get_ndim());
     }
     int64_t num_groups = local_num_groups;
     if (comm_.size() > 1) {
@@ -1188,7 +1343,7 @@ public:
         imr.residual.index_select(0, converged_local_idx);
 
       torch::Tensor values = evaluate_field_at_points(
-        block, local_fields_.at(block->get_gid()), converged_coords);
+        block, get_canonical_field(block->get_gid()), converged_coords);
 
       // Only accept this block's contribution where it strictly improves on
       // whatever this rank has already recorded for the same point. Points
@@ -1346,11 +1501,12 @@ public:
     int64_t max_rank = std::numeric_limits<int64_t>::max()) const
   {
     std::unordered_map<int64_t, physics::PatchBalance> result;
-    for (const auto& [gid, field] : local_fields_) {
+    for (int64_t gid : local_gids()) {
       auto it = assemblers.find(gid);
       AssemblerPtr assembler =
         it != assemblers.end() ? it->second : make_assembler_for_gid(gid);
-      result.emplace(gid, assembler->compute_balance(field, eps, max_rank));
+      result.emplace(gid,
+        assembler->compute_balance(get_canonical_field(gid), eps, max_rank));
     }
     return result;
   }
@@ -1493,18 +1649,128 @@ public:
     return mesh_->get_gid2rank();
   }
 
-  /// @brief Get this rank's own local field for a GID (no MPI). Call
-  /// .to_dense() on the result for a dense tensor.
+  /// @return Whether the fields are held as one global State.
+  bool is_global() const noexcept { return global_field_.defined(); }
+
+  /// @return The global field (undefined in per-patch mode).
+  const linalg::State& get_global_field() const noexcept
+  {
+    return global_field_;
+  }
+
+  /// @return GID -> (first dof, number of dofs) along the global field's
+  /// `space` index (empty in per-patch mode).
+  const std::unordered_map<int64_t, std::pair<int64_t, int64_t>>&
+  get_global_space() const noexcept
+  {
+    return global_space_;
+  }
+
+  /// @return Every local GID holding a field, sorted.
+  std::vector<int64_t> local_gids() const
+  {
+    std::vector<int64_t> gids;
+    if (global_field_.defined()) {
+      for (const auto& [gid, range] : global_space_)
+        gids.push_back(gid);
+    } else {
+      for (const auto& [gid, field] : local_fields_)
+        gids.push_back(gid);
+    }
+    std::sort(gids.begin(), gids.end());
+    return gids;
+  }
+
+  /// @return Whether `gid` is local and holds a field.
+  bool has_local_field(int64_t gid) const
+  {
+    return global_field_.defined() ? global_space_.count(gid) > 0
+                                   : local_fields_.count(gid) > 0;
+  }
+
+  /// @brief Get this rank's own local field for a GID (no MPI), as stored:
+  /// in global mode a view of the global field (its `space` index narrowed
+  /// to the patch's dofs, no copy when `space` leads its core), else the
+  /// patch's State. Call .to_dense() on the result for a dense tensor.
   /// @param gid Global ID of the mesh block.
   /// @throws ttnte::utils::runtime_error If GID is not local to this rank.
-  const linalg::State& get_local_field(int64_t gid) const
+  linalg::State get_local_field(int64_t gid) const
   {
-    auto it = local_fields_.find(gid);
-    if (it == local_fields_.end()) {
-      throw utils::runtime_error(*this, error_context("get_local_field"),
-        "GID " + std::to_string(gid) + " is not local to this rank");
+    if (global_field_.defined()) {
+      auto it = global_space_.find(gid);
+      if (it != global_space_.end()) {
+        return global_field_.narrow(
+          tensor::Dimension::SPACE, it->second.first, it->second.second);
+      }
+    } else {
+      auto it = local_fields_.find(gid);
+      if (it != local_fields_.end())
+        return it->second;
     }
-    return it->second;
+    throw utils::runtime_error(*this, error_context("get_local_field"),
+      "GID " + std::to_string(gid) + " is not local to this rank");
+  }
+
+  /// @brief This rank's own local field for a GID in ttnte's fixed order
+  /// (polar[, azimuthal], x[, y, z], energy, one index per core or axis), as
+  /// the error norms, balances and field evaluation need it. A fixed-order
+  /// field is returned as is; a laid-out dense field has its axes reordered
+  /// (still dense); a laid-out TT is densified per patch and decomposed by
+  /// TT-SVD at CANONICAL_TT_EPS (post-processing: arithmetic, not part of any
+  /// solve). A merged `space` index is the patch's control
+  /// points, row-major.
+  /// @throws ttnte::utils::runtime_error If GID is not local, or a merged
+  /// `space` index does not match the patch's control points.
+  linalg::State get_canonical_field(int64_t gid) const
+  {
+    using tensor::Dimension;
+    linalg::State field = get_local_field(gid);
+    if (!field.get_layout().has_value())
+      return field;
+    const auto& layout = *field.get_layout();
+    const auto block = local_block(gid);
+    const int64_t ndim = block->get_ndim();
+
+    std::vector<Dimension> order;
+    std::vector<int64_t> shape;
+    auto size_of = [&](Dimension d) {
+      for (const auto& idx : layout.indices())
+        if (idx.dimension() == d)
+          return idx.size();
+      return int64_t {0};
+    };
+    for (Dimension d : {Dimension::POLAR, Dimension::AZIMUTHAL}) {
+      if (layout.contains(d)) {
+        order.push_back(d);
+        shape.push_back(size_of(d));
+      }
+    }
+    const Dimension xyz[3] = {Dimension::X, Dimension::Y, Dimension::Z};
+    int64_t ctrlpts = 1;
+    for (int64_t d = 0; d < ndim; d++)
+      ctrlpts *= block->get_ctrlpts_size(d);
+    if (layout.contains(Dimension::SPACE)) {
+      if (size_of(Dimension::SPACE) != ctrlpts) {
+        throw utils::runtime_error(*this, error_context("get_canonical_field"),
+          "GID " + std::to_string(gid) + ": `space` has " +
+            std::to_string(size_of(Dimension::SPACE)) + " dofs, the patch " +
+            std::to_string(ctrlpts) + " control points");
+      }
+      order.push_back(Dimension::SPACE);
+    } else {
+      for (int64_t d = 0; d < ndim; d++)
+        order.push_back(xyz[d]);
+    }
+    for (int64_t d = 0; d < ndim; d++)
+      shape.push_back(block->get_ctrlpts_size(d));
+    order.push_back(Dimension::ENERGY);
+    shape.push_back(size_of(Dimension::ENERGY));
+
+    auto dense = field.to_dense(order).reshape(shape).contiguous();
+    // A dense field stays dense (axes reordered, no decomposition)
+    if (field.is_dense())
+      return linalg::State(linalg::DenseEngine(dense));
+    return linalg::State(linalg::TTEngine::from_dense(dense, CANONICAL_TT_EPS));
   }
 };
 

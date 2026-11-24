@@ -39,7 +39,7 @@ def _anisotropic_xs(num_groups, fissile=False):
         m.total = old.total
         p0 = old.scatter_gtg
         m.scatter_gtg = torch.cat([p0, 0.3 * p0])
-        m.absorption = old.total - p0[0].sum(1)  # finalize() would sum P1 too
+        m.absorption = old.total - p0[0].sum(0)  # out-scatter: [to, from] columns
         m.finalize()
         server.add_material(m)
         out.append(m)

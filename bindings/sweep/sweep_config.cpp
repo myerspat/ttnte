@@ -99,6 +99,11 @@ void register_SweepConfig(py::module_& m)
       &SweepConfig::global_inner_tolerance,
       "Within-set tolerances relative to the whole scalar flux: multiplied by "
       "||phi|| / ||phi_s||, capped at GLOBAL_TOLERANCE_CAP (sweep_config.hpp).")
+    .def_readwrite("reproducible", &SweepConfig::reproducible,
+      "One thread, no cross-rank traces: sweep the chunks in a fixed order "
+      "(bitwise reproducible; ~6 % slower on FDG meshes than the task graph, "
+      "whose completion order varies with machine load by ~1e-16; default "
+      "False).")
     .def_readwrite("certify", &SweepConfig::certify,
       "CROSS, GALERKIN: certify the converged solve with one exact transport "
       "solve of every group set (see SweepDriver.certification_error). The "

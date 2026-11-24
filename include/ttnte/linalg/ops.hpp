@@ -50,13 +50,14 @@ inline State mv(const Operator& a, const State& b)
 
       if constexpr (std::is_same_v<TypeA, TypeB>) {
         return State(mv(v0, v1));
-
+      } else if constexpr (std::is_same_v<TypeA, TTEngine> &&
+                           std::is_same_v<TypeB, DenseEngine>) {
+        // A TT operator on a dense state: contracted mode by mode, exact
+        return State(mv(v0, v1));
       } else {
-        throw utils::runtime_error(
-          "ttnte::linalg::mm", // intentionally kept as "mm" per original, or
-                               // update to "mv"
-          "Matrix multiplication between different "
-          "backend formats is not supported.");
+        throw utils::runtime_error("ttnte::linalg::mv",
+          "Matrix-vector product between these backend formats is not "
+          "supported.");
       }
     },
     a.get_variant(), b.get_variant());

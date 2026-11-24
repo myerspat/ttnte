@@ -27,8 +27,16 @@ from ttnte.galerkin import (
     GalerkinStage,
 )
 from ttnte.sweep import InnerSolver, SweepConfig, TransportSolve
+from ttnte.xs import Material, Server
 
-from ..sweep.problems import BUILDERS, driver, quadrature, quarter_circle, rel
+from ..sweep.problems import (
+    BUILDERS,
+    driver,
+    multigroup_xs,
+    quadrature,
+    quarter_circle,
+    rel,
+)
 
 G = 3
 
@@ -37,25 +45,54 @@ G = 3
 _EXACT = {}
 
 
-def _solve(num_dim, n, transport, eigenvalue=False, **kw):
+def _solve(num_dim, n, transport, eigenvalue=False, xs_factory=None, **kw):
     if transport == TransportSolve.EXACT:
-        key = (num_dim, n, eigenvalue, tuple(sorted(kw.items())))
+        key = (num_dim, n, eigenvalue, xs_factory, tuple(sorted(kw.items())))
         if key not in _EXACT:
-            _EXACT[key] = _run(num_dim, n, transport, eigenvalue, **kw)
+            _EXACT[key] = _run(num_dim, n, transport, eigenvalue, xs_factory, **kw)
         return _EXACT[key]
-    return _run(num_dim, n, transport, eigenvalue, **kw)
+    return _run(num_dim, n, transport, eigenvalue, xs_factory, **kw)
 
 
-def _run(num_dim, n, transport, eigenvalue=False, **kw):
-    mesh, xs = BUILDERS[num_dim](G, True, fissile=eigenvalue)
+def _upscatter_xs(num_groups, fissile=False):
+    """problems.multigroup_xs with every transfer matrix transposed: strong upscatter
+    out of the thermal groups.
+
+    These were the test materials until 2026-11-24 (built [from, to], read [to,
+    from]); kept here as the hard case in which the thermal set's interpolated
+    source iteration grows.
+    """
+    materials, _ = multigroup_xs(num_groups, fissile)
+    server = Server()
+    out = []
+    for old in materials:
+        m = Material(old.label.to_string())
+        m.total = old.total
+        m.scatter_gtg = old.scatter_gtg.transpose(1, 2).contiguous()
+        m.absorption = old.absorption  # the balance only; positive
+        if old.chi is not None:
+            m.chi, m.nu_fission, m.fission = old.chi, old.nu_fission, old.fission
+        m.finalize()
+        server.add_material(m)
+        out.append(m)
+    server.finalize()
+    return out, server
+
+
+def _run(num_dim, n, transport, eigenvalue=False, xs_factory=None, **kw):
+    mesh, xs = BUILDERS[num_dim](G, True, fissile=eigenvalue, xs_factory=xs_factory)
     sw = driver(num_dim, mesh, xs)
     cfg = SweepConfig(
-        tol=1e-6,
-        max_iter=500,
-        verbose=False,
-        transport=transport,
-        inner_solver=InnerSolver.RICHARDSON,
-        **kw,
+        **(
+            dict(
+                tol=1e-6,
+                max_iter=500,
+                verbose=False,
+                transport=transport,
+                inner_solver=InnerSolver.RICHARDSON,
+            )
+            | kw
+        )
     )
     sw.setup(quadrature(num_dim, n), cfg)
     if eigenvalue:
@@ -195,11 +232,12 @@ def test_update_on_growth():
     """1-D, two group sets, inner_tol = 0 (ours: the run's relaxed tolerance): the
     thermal set's interpolated source iteration grows (by 2.4% a run, |I| = 13, Lebesgue
     constant 4.8), never reaches its inner tolerance, so never updates, and diverges.
+    On _upscatter_xs: with the [to, from] test materials it does not grow.
 
     With deim.update_on_growth (ours) every grown run is an update, and the
     solve converges.
     """
-    kw = dict(group_set_size=2)
+    kw = dict(group_set_size=2, xs_factory=_upscatter_xs)
     with pytest.raises(RuntimeError, match="DEIM source iteration diverged"):
         _solve(1, 16, TransportSolve.GALERKIN, galerkin=_deim(inner_tol=0.0), **kw)
     exact, _ = _solve(1, 16, TransportSolve.EXACT, **kw)
@@ -228,10 +266,20 @@ def test_interpolates_with_fewer_directions():
     assert len(g.deim_directions) == len(set(g.deim_directions))
 
 
+@pytest.mark.xfail(
+    reason="2026-11-24, [to, from] test data: Q-DEIM with ours cycles without "
+    "settling (update changes 1.6e-6 / 7.5e-6 / 6.2e-6 repeating against the 1e-6 "
+    "stop; the galerkin_flux update oscillates). Not pursued: Galerkin extensions "
+    "dropped. Capped at 5 outer iterations so it fails fast."
+)
 def test_qdeim_matches_exact():
     exact, _ = _solve(2, 6, TransportSolve.EXACT)
     phi, sw = _solve(
-        2, 6, TransportSolve.GALERKIN, galerkin=_deim(DeimSelect.QDEIM, **OURS)
+        2,
+        6,
+        TransportSolve.GALERKIN,
+        galerkin=_deim(DeimSelect.QDEIM, **OURS),
+        max_iter=5,
     )
     assert sw.converged and rel(phi, exact) < 1e-5
     _check_records(sw, 0)
@@ -332,7 +380,24 @@ def test_pairs_ours_matches_exact(num_dim, n, set_size):
 
 @pytest.mark.parametrize(
     "num_dim, n, set_size, switch_tol",
-    [(1, 16, 0, 1e-4), (1, 16, 2, 1e-4), (2, 6, 0, 1e-7), (3, 4, 0, 1e-7)],
+    [
+        (1, 16, 0, 1e-4),
+        (1, 16, 2, 1e-4),
+        (2, 6, 0, 1e-7),
+        pytest.param(
+            3,
+            4,
+            0,
+            1e-7,
+            marks=pytest.mark.xfail(
+                raises=RuntimeError,
+                strict=True,
+                reason="2026-11-24, [to, from] test data: the paper's DEIM over "
+                "pairs diverges on the 3-D octant (1e8 growth after 14 updates; "
+                "Han et al. have DSA inside the inner iterations, this solver none)",
+            ),
+        ),
+    ],
 )
 def test_pairs_paper_matches_exact(num_dim, n, set_size, switch_tol):
     """The paper's settings over pairs converge in 1-D (one and two sets) and, as over

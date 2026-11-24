@@ -24,7 +24,11 @@ DRIVERS = {1: IGASweepDriver1D, 2: IGASweepDriver2D, 3: IGASweepDriver3D}
 
 def multigroup_xs(num_groups, fissile=False):
     """A scattering (optionally fissile) fuel and a moderator with downscatter and weak
-    upscatter, scattering ratio below one."""
+    upscatter, scattering ratio below one.
+
+    The transfer is built from source to sink and stored [to, from], ttnte's
+    order (group g's equation gets sum_h S[g, h] phi_h).
+    """
     G = num_groups
     g = torch.arange(G, dtype=torch.float64)
     materials = []
@@ -42,7 +46,8 @@ def multigroup_xs(num_groups, fissile=False):
                 elif dst == src - 1:
                     scatter[0, src, dst] = 0.05
             scatter[0, src] *= out / scatter[0, src].sum()
-        m.scatter_gtg = scatter
+        # Built [from, to] (row src sums to its out-scatter); stored [to, from]
+        m.scatter_gtg = scatter.transpose(1, 2).contiguous()
         if fissile and name == "Fuel":
             chi = torch.exp(-g)
             m.chi = chi / chi.sum()

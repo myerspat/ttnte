@@ -306,6 +306,26 @@ message(
          "${TTNTE_DEIM_DIVERGENCE_GROWTH}x the switch's norm, angular "
          "update factors <= ${TTNTE_ANGULAR_FACTOR_MB} MB")
 
+# Solution post-processing (include/ttnte/driver/transport_solution.hpp): the
+# TT-SVD tolerance converting a laid-out TT field to the fixed per-patch order,
+# and the relative rounding of a field difference in the error norms (both
+# relative). PUBLIC: the header is compiled in the bindings too, and both
+# targets must agree
+set(TTNTE_CANONICAL_TT_EPS
+    1e-14
+    CACHE STRING
+          "TT-SVD tolerance of a laid-out field's fixed-order (canonical) form")
+set(TTNTE_ERROR_DIFFERENCE_EPS
+    1e-14
+    CACHE STRING
+          "Relative TT rounding of a field difference in the error norms")
+target_compile_definitions(
+  ttnte_static PUBLIC TTNTE_CANONICAL_TT_EPS=${TTNTE_CANONICAL_TT_EPS}
+                      TTNTE_ERROR_DIFFERENCE_EPS=${TTNTE_ERROR_DIFFERENCE_EPS})
+message(STATUS "  Solution settings: canonical TT-SVD at "
+               "${TTNTE_CANONICAL_TT_EPS}, error differences rounded at "
+               "${TTNTE_ERROR_DIFFERENCE_EPS}")
+
 option(TTNTE_OPENMP "Compile with OpenMP (parallel at::parallel_for)" ON)
 if(TTNTE_OPENMP)
   file(GLOB TORCH_OMP_LIBS "${TORCH_INSTALL_PREFIX}/lib/libgomp*.so*"

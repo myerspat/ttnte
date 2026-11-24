@@ -1,7 +1,9 @@
 #include "ttnte/driver/transport_solution.hpp"
 #include "ttnte/cad/patch.hpp"
+#include "ttnte/parallel/communicator.hpp"
 #include <c10/util/SmallVector.h>
 #include <limits>
+#include <optional>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
 
@@ -18,6 +20,39 @@ static void register_TransportSolution_impl(
 
   py::class_<TransportSolution, SolutionPtr>(m, class_name.c_str())
     // =================================================================
+    // Construction (fields added after)
+    .def_static(
+      "create",
+      [](typename TransportSolution::Mesh::Ptr mesh,
+        ttnte::math::QuadratureSet::Ptr quadrature,
+        ttnte::xs::Server::Ptr xs_server, std::optional<double> k_eff,
+        bool has_angular_dependence) {
+        return TransportSolution::create(ttnte::parallel::Communicator::world(),
+          std::move(mesh), std::move(quadrature), std::move(xs_server),
+          ttnte::physics::DGTransportAssemblerConfig(), k_eff,
+          has_angular_dependence);
+      },
+      "An empty solution on this rank's mesh; add fields with "
+      "add_local_patch() or set_global_field().",
+      py::arg("mesh"), py::arg("quadrature"), py::arg("xs_server"),
+      py::arg("k_eff") = py::none(), py::arg("has_angular_dependence") = true)
+    .def("add_local_patch", &TransportSolution::add_local_patch,
+      "Hold `field` (fixed order, or with a layout) for local patch `gid`.",
+      py::arg("gid"), py::arg("field"))
+    .def("set_global_field", &TransportSolution::set_global_field,
+      "Hold one laid-out field over every local patch: `ranges` lists "
+      "(gid, first dof, number of dofs) along its `space` index.",
+      py::arg("field"), py::arg("ranges"))
+    .def_property_readonly("is_global", &TransportSolution::is_global)
+    .def_property_readonly("global_field", &TransportSolution::get_global_field,
+      py::return_value_policy::reference_internal)
+    .def_property_readonly("global_space", &TransportSolution::get_global_space)
+    .def("local_gids", &TransportSolution::local_gids)
+    .def("get_canonical_field", &TransportSolution::get_canonical_field,
+      "Patch `gid`'s field in ttnte's fixed order (a laid-out field is "
+      "densified per patch and TT-decomposed; post-processing).",
+      py::arg("gid"), py::call_guard<py::gil_scoped_release>())
+    // =================================================================
     // Public methods
     .def("compute_scalar_flux", &TransportSolution::compute_scalar_flux,
       "Reduce every local field to its scalar flux (0th angular moment). "
@@ -32,9 +67,10 @@ static void register_TransportSolution_impl(
       "compute_scalar_flux()'d solution.",
       py::arg("group"), py::call_guard<py::gil_scoped_release>())
     .def("get_local_field", &TransportSolution::get_local_field,
-      "Get this rank's own local field for a GID (no MPI). Call .to_dense() "
-      "on the result for a dense tensor.",
-      py::arg("gid"), py::return_value_policy::reference_internal)
+      "Get this rank's own local field for a GID (no MPI), as stored: a view "
+      "of the global field in global mode. Call .to_dense() on the result "
+      "for a dense tensor.",
+      py::arg("gid"))
     .def("compute_errors", &TransportSolution::compute_errors,
       "Per-patch, per-energy-group relative L2 error against a reference "
       "TransportSolution (which may live on a differently-refined NURBS "

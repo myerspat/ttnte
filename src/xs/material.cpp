@@ -75,17 +75,16 @@ void Material::finalize()
     }
   }
 
-  // Calculate absorption if not given
+  // Calculate absorption if not given: all removal that does not come back
+  // out of the scattering matrix (capture + fission - extra neutrons of
+  // (n,xn)), so that the particle balance's scatter_out = total - absorption
+  // is the true out-scatter. scatter_gtg_ is (L, G, G), indexed [l][to, from]
+  // (group g's equation gets sum_h S_0[g, h] phi_h, as the solvers assemble
+  // it), so group h's out-scatter is the column sum of the P0 block. (It
+  // used to sum over l, a (G, G) result for G > 1, and to subtract fission,
+  // which put the fission removal into scatter_out.)
   if (!absorption_.defined()) {
-    if (is_fissile_ && !fission_.defined()) {
-      throw utils::runtime_error(*this, error_context("finalize"),
-        "Either the fission or absorption cross sections must be set for a\n "
-        "fissile material");
-    }
-    absorption_ = total_ - scatter_gtg_.sum(0);
-    if (is_fissile_) {
-      absorption_.sub_(fission_);
-    }
+    absorption_ = total_ - scatter_gtg_.select(0, 0).sum(0);
 
     auto mask = absorption_ < 0;
     if ((absorption_ < 0).any().item<bool>()) {

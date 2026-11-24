@@ -5,6 +5,7 @@ set(LINALG_SRC_REL
     operator.cpp
     state.cpp
     tt_engine.cpp
+    dense_engine.cpp
     matrix_ops.cpp
     banded_lu.cpp
     banded_cholesky.cpp
@@ -35,6 +36,7 @@ set(LINALG_BINDINGS_REL
     operator.cpp
     state.cpp
     tt_engine.cpp
+    dense_engine.cpp
     neighbor_coupling.cpp
     source.cpp
     linear_system.cpp

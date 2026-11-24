@@ -3,6 +3,7 @@
 #include "ttnte/linalg/ops.hpp"
 #include "ttnte/python/numpy.hpp"
 #include <numbers>
+#include <numeric>
 
 namespace ttnte::math {
 
@@ -89,8 +90,22 @@ linalg::State QuadratureSet::integrate(
 
         return linalg::State(std::move(result_tt));
       } else {
-        throw utils::runtime_error("ttnte::math::QuadratureSet::integrate",
-          "This State format is not supported yet");
+        // Dense, fixed order: the leading 1 (or, tensor product, 2) axes are
+        // the angles; contract them with the weights (exact, no rounding)
+        const auto& T = engine.get_tensor();
+        const int64_t num_angular = is_tensor_product_ ? 2 : 1;
+        if (T.dim() <= num_angular) {
+          throw utils::runtime_error("ttnte::math::QuadratureSet::integrate",
+            "The given State does not have enough modes for this "
+            "quadrature's angular dimensions");
+        }
+        std::vector<int64_t> angular(
+          T.sizes().begin(), T.sizes().begin() + num_angular);
+        auto w = get_weights().to(T.options()).reshape(angular);
+        std::vector<int64_t> axes(num_angular);
+        std::iota(axes.begin(), axes.end(), 0);
+        return linalg::State(
+          linalg::DenseEngine(torch::tensordot(w, T, axes, axes).contiguous()));
       }
     },
     state.get_variant());

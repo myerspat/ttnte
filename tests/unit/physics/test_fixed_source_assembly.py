@@ -233,8 +233,9 @@ def _two_group_scatterer(device, dtype):
     mat.nu_fission = torch.zeros(2, dtype=dtype, device=device)
     mat.fission = torch.zeros(2, dtype=dtype, device=device)
     mat.absorption = torch.tensor([0.1, 0.6], dtype=dtype, device=device)
+    # [to, from]: group 0 scatters 0.3 within and 0.1 down to group 1
     mat.scatter_gtg = torch.tensor(
-        [[[0.3, 0.1], [0.0, 0.6]]], dtype=dtype, device=device
+        [[[0.3, 0.0], [0.1, 0.6]]], dtype=dtype, device=device
     )
     mat.finalize()
     server.add_material(mat)

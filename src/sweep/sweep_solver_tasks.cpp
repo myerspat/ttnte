@@ -171,6 +171,31 @@ SweepBlock SweepSolver::make_block(const std::vector<int64_t>& directions,
   return block;
 }
 
+double SweepSolver::store_sampled_angular_flux()
+{
+  if (!config_.store_angular_flux || !sampled_transport())
+    return 0.0;
+  // Each set's sampler holds the flux of its last transport solve (the one
+  // the per-solve evaluation used to leave in psi). Evaluated at every
+  // direction and dof on the samplers' threads, as in sampled_group_set
+  auto t0 = std::chrono::steady_clock::now();
+  const int64_t solver_threads = std::max<int64_t>(1, config_.num_threads);
+  ThreadCountGuard threads(
+    config_.sampling_threads > 0
+      ? std::min(config_.sampling_threads, solver_threads)
+      : solver_threads);
+  for (size_t s = 0; s < samplers_.size(); s++) {
+    const auto group_index = torch::tensor(group_indices_[s], torch::kInt64);
+    for (size_t i = 0; i < patches_.size(); i++)
+      patches_[i].psi.index_copy_(1, group_index, sampled_patch_psi(s, i));
+  }
+  const double seconds =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+      .count();
+  sampling_timings_["angular_flux"] += seconds;
+  return seconds;
+}
+
 torch::Tensor SweepSolver::sampled_patch_psi(size_t s, size_t local) const
 {
   std::vector<int64_t> dirs(omega_.size(0)), groups(group_indices_[s].size()),
@@ -439,15 +464,9 @@ void SweepSolver::sampled_group_set(size_t s)
   // The iteration has what it needs (moments, traces): the sampler may now
   // compress the flux it keeps or stores (GALERKIN: svd_tol)
   sampler.compress();
+  // (The stored angular flux, if any, is evaluated once after the outer
+  // iteration: store_sampled_angular_flux)
 
-  // 3. Angular flux, if stored: each patch's psi at the set's groups,
-  // evaluated from the low-rank flux at every direction and dof
-  if (config_.store_angular_flux) {
-    const auto group_index = torch::tensor(groups, torch::kInt64);
-    for (size_t i = 0; i < patches_.size(); i++)
-      patches_[i].psi.index_copy_(1, group_index, sampled_patch_psi(s, i));
-    lap("angular_flux");
-  }
   // Restore torch's thread count before the bookkeeping
   threads.reset();
 
@@ -516,9 +535,49 @@ void SweepSolver::sweep_group_set(size_t s)
   // chunk schedule per direction block (run_chunk), plus the MPI trace
   // exchange tasks. reset() puts every task back to WAITING so the same
   // graph runs again
-  dags_[s]->reset();
   auto t0 = std::chrono::steady_clock::now();
-  scheduler_->execute(*dags_[s], task::ExecutionMode::PUSH);
+  bool exchanges = false;
+  for (size_t a = 0; a < recvs_.size(); a++)
+    exchanges = exchanges || !recvs_[a].empty() || !sends_[a].empty();
+  if (config_.reproducible && config_.num_threads <= 1 && !exchanges) {
+    // One thread, no cross-rank traces: every direction block's chunks in
+    // a fixed topological order of its schedule, as sweep_fibers() does.
+    // The tasks add their moments into moments_next in completion order,
+    // which under the scheduler depends on timing (a loaded machine gave
+    // results differing by ~1e-16 run to run); here the order is fixed, so
+    // the sweep is reproducible bitwise. The loop is one task of the
+    // scheduler's pool: on the calling (Python) thread the same loop took
+    // 16.8 s against the scheduler's 14.6 s (k = 4 lattice), on a pool
+    // thread as fast
+    if (serial_dags_.size() < group_indices_.size())
+      serial_dags_.resize(group_indices_.size());
+    auto& serial = serial_dags_[s];
+    if (!serial) {
+      for (size_t b = 0; b < direction_blocks_.size(); b++)
+        chunk_order(direction_blocks_[b].set); // cached before the task
+      serial = std::make_unique<task::TaskGraph>();
+      auto* task = serial->create_task(
+        task::DeviceTarget::CPU_ASYNC, "sweep_serial_g" + std::to_string(s));
+      task->set_payload([this, s]() {
+        for (size_t b = 0; b < direction_blocks_.size(); b++) {
+          for (size_t c : chunk_orders_[direction_blocks_[b].set]) {
+            auto tc = std::chrono::steady_clock::now();
+            run_chunk(b, s, c);
+            task_nanoseconds_ +=
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - tc)
+                .count();
+          }
+        }
+        return task::TaskStatus::COMPLETED;
+      });
+    }
+    serial->reset();
+    scheduler_->execute(*serial, task::ExecutionMode::PUSH);
+  } else {
+    dags_[s]->reset();
+    scheduler_->execute(*dags_[s], task::ExecutionMode::PUSH);
+  }
   dag_nanoseconds_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now() - t0)
                         .count();
@@ -715,6 +774,8 @@ void SweepSolver::sweep()
     transport_group_set(s);
     commit_group_set(s);
   }
+  // A step leaves the stored angular flux of its own transport solves
+  store_sampled_angular_flux();
 }
 
 int64_t SweepSolver::num_tasks() const noexcept

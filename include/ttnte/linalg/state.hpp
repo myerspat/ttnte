@@ -1,13 +1,16 @@
 #pragma once
 
+#include "ttnte/linalg/dense_engine.hpp"
 #include "ttnte/linalg/format_type.hpp"
 #include "ttnte/linalg/tt_engine.hpp"
+#include "ttnte/tensor/layout.hpp"
 #include "ttnte/utils/exception.hpp"
 #include "ttnte/utils/label.hpp"
 #include <ATen/core/ivalue.h>
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 /// @file
 /// @brief Defines the State and StateData classes for representing mathematical
@@ -26,19 +29,30 @@ class StateData : public torch::CustomClassHolder {
 public:
   // =================================================================
   // Public types
-  /// @brief Variant type used to store different underlying engine types.
-  using VectorVariant = std::variant<TTEngine>;
+  /// @brief Variant type used to store different underlying engine types:
+  /// a tensor train, or a dense tensor (a field that is not low rank).
+  using VectorVariant = std::variant<TTEngine, DenseEngine>;
 
   // =================================================================
   // Public data
   /// Storage for the underlying vector/tensor engine.
   VectorVariant vector_;
+  /// What the cores' modes are: core k's m-mode is the indices
+  /// `layout_->core(k)` merged in order (the first slowest). Absent: the
+  /// modes are positional only (the caller's convention, e.g. AMEn's fixed
+  /// order). Kept with the data so every handle sharing it agrees, also
+  /// after in-place operations.
+  std::optional<tensor::Layout> layout_;
 
   // =================================================================
   // Public constructors
   /// @brief Construct a new StateData object.
   /// @param vector The underlying vector variant to store.
-  StateData(VectorVariant vector) : vector_(std::move(vector)) {}
+  /// @param layout The layout of its modes, if any (not checked here).
+  StateData(
+    VectorVariant vector, std::optional<tensor::Layout> layout = std::nullopt)
+    : vector_(std::move(vector)), layout_(std::move(layout))
+  {}
 };
 
 /// @class State
@@ -82,6 +96,20 @@ private:
     return "ttnte::linalg::State::" + func_name;
   }
 
+  /// @return detail::common_layout(a, b) (declared before the free
+  /// functions, which come after the class).
+  static std::optional<tensor::Layout> detail_common_layout(
+    const State& a, const State& b);
+
+  /// @return The layout, which `func_name` requires.
+  /// @throws ttnte::utils::runtime_error If the state has none.
+  const tensor::Layout& require_layout(const std::string& func_name) const;
+
+  /// @return A new State sharing nothing with this one: `vector` with
+  /// `layout` and this state's label (cloned if user defined).
+  State derived(StateData::VectorVariant vector,
+    std::optional<tensor::Layout> layout) const;
+
 public:
   // =================================================================
   // Public constructors
@@ -110,6 +138,40 @@ public:
         "TT-vector, all n-modes should be size 1");
     }
     data_ = c10::make_intrusive<StateData>(std::move(engine));
+  }
+
+  /// @brief Construct a new State from a Tensor Train engine whose modes
+  /// follow `layout`.
+  /// @param engine The TTEngine representing a TT-vector.
+  /// @param layout The indices of each core (none: positional modes).
+  /// @param label Optional string label for the state.
+  /// @throws ttnte::utils::runtime_error If the engine is not a TT-vector or
+  /// the layout does not match its cores (see set_layout()).
+  State(TTEngine engine, std::optional<tensor::Layout> layout,
+    std::optional<std::string> label = std::nullopt)
+    : State(std::move(engine), std::move(label))
+  {
+    set_layout(std::move(layout));
+  }
+
+  /// @brief Construct a new State from a dense tensor (one axis per mode).
+  /// @param engine The DenseEngine.
+  /// @param label Optional string label for the state.
+  State(DenseEngine engine, std::optional<std::string> label = std::nullopt)
+    : label_(label.has_value() ? Label::from_string(*label)
+                               : Label::create_internal())
+  {
+    data_ = c10::make_intrusive<StateData>(std::move(engine));
+  }
+
+  /// @brief Construct a new dense State whose modes follow `layout`.
+  /// @throws ttnte::utils::runtime_error If the layout does not match the
+  /// tensor's axes (see set_layout()).
+  State(DenseEngine engine, std::optional<tensor::Layout> layout,
+    std::optional<std::string> label = std::nullopt)
+    : State(std::move(engine), std::move(label))
+  {
+    set_layout(std::move(layout));
   }
 
   // =================================================================
@@ -216,7 +278,8 @@ public:
   /// @brief Restrict a physical dimension to a contiguous sub-range in-place.
   /// `dim` indexes the layout [m_0, m_1, …, m_{K-1}] (n-modes are always 1
   /// for State and are never narrowed). `start` may be negative to index
-  /// from the end of the mode.
+  /// from the end of the mode. With a layout, core `dim` must hold a single
+  /// index (its size is updated); narrow a merged core by Dimension.
   /// @param dim    Physical axis to narrow.
   /// @param start  First index to keep; negative counts from the end.
   /// @param length Number of indices to keep.
@@ -227,6 +290,36 @@ public:
   /// (out-of-place). See narrow_() for parameter semantics.
   /// @return A new State with the specified dimension narrowed.
   State narrow(size_t dim, int64_t start, int64_t length = 1) const;
+
+  /// @brief Restrict the index of dimension `dim` to a contiguous sub-range,
+  /// wherever the layout puts it (in-place). No arithmetic: the core holding
+  /// it is narrowed, a view when the index is the core's only or first one.
+  /// @param dim    A dimension in the layout (not OTHER).
+  /// @param start  First index to keep; negative counts from the end.
+  /// @param length Number of indices to keep (>= 1).
+  /// @throws ttnte::utils::runtime_error Without a layout, or if `dim` is
+  /// not in it or the range is out of bounds.
+  State& narrow_(tensor::Dimension dim, int64_t start, int64_t length = 1);
+
+  /// @brief Out-of-place narrow_() by dimension.
+  State narrow(tensor::Dimension dim, int64_t start, int64_t length = 1) const;
+
+  /// @brief Contract indices with a weight tensor:
+  /// sum_{i_1..i_n} w[i_1..i_n] x[.., i_1, .., i_n, ..], e.g. the angular
+  /// indices with the quadrature weights (the scalar flux). The indices may
+  /// sit in one core or across adjacent cores; every core strictly between
+  /// the first and the last one involved must hold only contracted indices.
+  /// The cores involved become one core of their kept indices (first core's,
+  /// then last core's); with none kept, the remaining rank matrix is
+  /// absorbed into the next core (the previous one at the end of the train).
+  /// @param dims    The dimensions to contract, distinct, in the layout.
+  /// @param weights One axis per entry of `dims`, in that order, each of the
+  ///   index's size.
+  /// @return A new State with those indices removed from its layout.
+  /// @throws ttnte::utils::runtime_error Without a layout, on a bad `dims` or
+  /// `weights`, or if every index would be contracted (use sum()).
+  State contract(const std::vector<tensor::Dimension>& dims,
+    const torch::Tensor& weights) const;
 
   /// @brief Reverse the index ordering of one or more modes in-place.
   /// `dims` follows the same layout convention as TTEngine::flip_().
@@ -295,8 +388,7 @@ public:
       std::visit([&](const auto& v) -> StateData::VectorVariant { return -v; },
         get_variant());
 
-    return State(c10::make_intrusive<StateData>(std::move(new_variant)),
-      label_.is_user_defined() ? label_.clone() : Label::create_internal());
+    return derived(std::move(new_variant), get_layout());
   }
 
   /// @brief In-place addition with a scalar or tensor.
@@ -344,42 +436,36 @@ public:
   }
 
   /// @brief In-place addition with another State.
-  State& operator+=(const State& other)
-  {
-    std::visit([&](auto& v0, const auto& v1) { v0 += v1; }, get_variant(),
-      other.get_variant());
-    return *this;
-  }
+  State& operator+=(const State& other);
 
   /// @brief In-place subtraction with another State.
-  State& operator-=(const State& other)
-  {
-    std::visit([&](auto& v0, const auto& v1) { v0 -= v1; }, get_variant(),
-      other.get_variant());
-    return *this;
-  }
+  State& operator-=(const State& other);
 
   /// @brief In-place multiplication with another State.
-  State& operator*=(const State& other)
-  {
-    std::visit([&](auto& v0, const auto& v1) { v0 *= v1; }, get_variant(),
-      other.get_variant());
-    return *this;
-  }
+  State& operator*=(const State& other);
 
   /// @brief In-place division by another State.
-  State& operator/=(const State& other)
-  {
-    std::visit([&](auto& v0, const auto& v1) { v0 /= v1; }, get_variant(),
-      other.get_variant());
-    return *this;
-  }
+  State& operator/=(const State& other);
 
   // =================================================================
   // Public getters / setters
 
   /// @brief Get the label of the state.
   const Label& get_label() const noexcept { return label_; }
+
+  /// @return The layout of the modes (empty: positional only).
+  /// @throws ttnte::utils::runtime_error If the State is undefined.
+  const std::optional<tensor::Layout>& get_layout() const
+  {
+    return get_data()->layout_;
+  }
+
+  /// @brief Set (or clear, with std::nullopt) the layout of the modes, for
+  /// every handle sharing this state's data.
+  /// @throws ttnte::utils::runtime_error If it has a different number of
+  /// cores than the TT, an index without a size, or a core whose index sizes
+  /// do not multiply to the core's mode size.
+  void set_layout(std::optional<tensor::Layout> layout);
 
   /// @brief Get the underlying StateData (const).
   /// @throws ttnte::utils::runtime_error If the State is undefined.
@@ -448,8 +534,30 @@ public:
   /// support dense conversion.
   torch::Tensor to_dense() const;
 
+  /// @brief The dense tensor with one axis per index, in `order`.
+  /// @param order Every dimension of the layout, once each.
+  /// @throws ttnte::utils::runtime_error Without a layout, or if `order` is
+  /// not a permutation of the layout's dimensions.
+  torch::Tensor to_dense(const std::vector<tensor::Dimension>& order) const;
+
   /// @brief Check if the state is represented by a Tensor Train engine.
   bool is_tt() const { return std::holds_alternative<TTEngine>(get_variant()); }
+
+  /// @brief Check if the state is a dense tensor (DenseEngine).
+  bool is_dense() const
+  {
+    return std::holds_alternative<DenseEngine>(get_variant());
+  }
+
+  /// @brief Retrieve the underlying DenseEngine.
+  /// @throws ttnte::utils::runtime_error If the state is not dense.
+  const DenseEngine& as_dense() const
+  {
+    if (auto* d = std::get_if<DenseEngine>(&get_variant()))
+      return *d;
+    throw utils::runtime_error(
+      *this, error_context("as_dense"), "State does not hold a DenseEngine");
+  }
 
   /// @return The number of physical (non-trivial) dimensions.
   /// For TT states: counts modes with size > 1 across all cores, which equals
@@ -473,6 +581,42 @@ public:
 // Free Functions / Operators for States
 // =================================================================
 
+namespace detail {
+/// @return A TT-vector as a dense engine (one axis per mode).
+DenseEngine densify(const TTEngine& tt);
+
+/// @brief Visit two states' engines with `f`; a TT meeting a dense engine is
+/// densified first (a sum or product with a dense field is not low rank).
+template<typename F>
+State visit_common(const State& a, const State& b, F&& f)
+{
+  return std::visit(
+    [&](const auto& v0, const auto& v1) -> State {
+      using A = std::decay_t<decltype(v0)>;
+      using B = std::decay_t<decltype(v1)>;
+      if constexpr (std::is_same_v<A, B>)
+        return State(f(v0, v1));
+      else if constexpr (std::is_same_v<A, TTEngine>)
+        return State(f(densify(v0), v1));
+      else
+        return State(f(v0, densify(v1)));
+    },
+    a.get_variant(), b.get_variant());
+}
+
+/// @return The layout two states share (either's when one has none).
+/// @throws ttnte::utils::runtime_error If both have layouts and they differ.
+std::optional<tensor::Layout> common_layout(const State& a, const State& b);
+
+/// @return `result` with `layout` set.
+inline State with_layout(State result, std::optional<tensor::Layout> layout)
+{
+  if (layout.has_value())
+    result.set_layout(std::move(layout));
+  return result;
+}
+} // namespace detail
+
 /// @brief Addition of a State and a scalar/tensor.
 template<typename T>
 typename std::enable_if<std::is_arithmetic<T>::value ||
@@ -480,8 +624,10 @@ typename std::enable_if<std::is_arithmetic<T>::value ||
   State>::type
 operator+(const State& a, const T& b)
 {
-  return std::visit(
-    [&](const auto& v) -> State { return State(v + b); }, a.get_variant());
+  return detail::with_layout(
+    std::visit(
+      [&](const auto& v) -> State { return State(v + b); }, a.get_variant()),
+    a.get_layout());
 }
 
 /// @brief Addition of a scalar/tensor and a State.
@@ -497,9 +643,11 @@ operator+(const T& a, const State& b)
 /// @brief Addition of two States.
 inline State operator+(const State& a, const State& b)
 {
-  return std::visit(
-    [](const auto& v0, const auto& v1) -> State { return State(v0 + v1); },
-    a.get_variant(), b.get_variant());
+  auto layout = detail::common_layout(a, b);
+  return detail::with_layout(
+    detail::visit_common(
+      a, b, [](const auto& v0, const auto& v1) { return v0 + v1; }),
+    std::move(layout));
 }
 
 /// @brief Subtraction of a scalar/tensor from a State.
@@ -519,16 +667,20 @@ typename std::enable_if<std::is_arithmetic<T>::value ||
   State>::type
 operator-(const T& a, const State& b)
 {
-  return std::visit(
-    [&](const auto& v) -> State { return State(a - v); }, b.get_variant());
+  return detail::with_layout(
+    std::visit(
+      [&](const auto& v) -> State { return State(a - v); }, b.get_variant()),
+    b.get_layout());
 }
 
 /// @brief Subtraction of two States.
 inline State operator-(const State& a, const State& b)
 {
-  return std::visit(
-    [&](const auto& v0, const auto& v1) -> State { return State(v0 - v1); },
-    a.get_variant(), b.get_variant());
+  auto layout = detail::common_layout(a, b);
+  return detail::with_layout(
+    detail::visit_common(
+      a, b, [](const auto& v0, const auto& v1) { return v0 - v1; }),
+    std::move(layout));
 }
 
 /// @brief Multiplication of a State and a scalar/tensor.
@@ -538,8 +690,10 @@ typename std::enable_if<std::is_arithmetic<T>::value ||
   State>::type
 operator*(const State& a, const T& b)
 {
-  return std::visit(
-    [&](const auto& v) -> State { return State(v * b); }, a.get_variant());
+  return detail::with_layout(
+    std::visit(
+      [&](const auto& v) -> State { return State(v * b); }, a.get_variant()),
+    a.get_layout());
 }
 
 /// @brief Multiplication of a scalar/tensor and a State.
@@ -555,9 +709,11 @@ operator*(const T& a, const State& b)
 /// @brief Multiplication of two States.
 inline State operator*(const State& a, const State& b)
 {
-  return std::visit(
-    [](const auto& v0, const auto& v1) -> State { return State(v0 * v1); },
-    a.get_variant(), b.get_variant());
+  auto layout = detail::common_layout(a, b);
+  return detail::with_layout(
+    detail::visit_common(
+      a, b, [](const auto& v0, const auto& v1) { return v0 * v1; }),
+    std::move(layout));
 }
 
 /// @brief Division of a State by a scalar/tensor.
@@ -567,8 +723,10 @@ typename std::enable_if<std::is_arithmetic<T>::value ||
   State>::type
 operator/(const State& a, const T& b)
 {
-  return std::visit(
-    [&](const auto& v) -> State { return State(v / b); }, a.get_variant());
+  return detail::with_layout(
+    std::visit(
+      [&](const auto& v) -> State { return State(v / b); }, a.get_variant()),
+    a.get_layout());
 }
 
 /// @brief Division of a scalar/tensor by a State.
@@ -578,16 +736,20 @@ typename std::enable_if<std::is_arithmetic<T>::value ||
   State>::type
 operator/(const T& a, const State& b)
 {
-  return std::visit(
-    [&](const auto& v) -> State { return State(a / v); }, b.get_variant());
+  return detail::with_layout(
+    std::visit(
+      [&](const auto& v) -> State { return State(a / v); }, b.get_variant()),
+    b.get_layout());
 }
 
 /// @brief Division of two States.
 inline State operator/(const State& a, const State& b)
 {
-  return std::visit(
-    [](const auto& v0, const auto& v1) -> State { return State(v0 / v1); },
-    a.get_variant(), b.get_variant());
+  auto layout = detail::common_layout(a, b);
+  return detail::with_layout(
+    detail::visit_common(
+      a, b, [](const auto& v0, const auto& v1) { return v0 / v1; }),
+    std::move(layout));
 }
 
 } // namespace ttnte::linalg

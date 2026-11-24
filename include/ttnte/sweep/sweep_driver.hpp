@@ -321,6 +321,9 @@ private:
 
   /// One sweep DAG per group set.
   std::vector<std::unique_ptr<task::TaskGraph>> dags_;
+  /// Per group set: one task running the set's sweep in a fixed chunk order
+  /// (one thread, no cross-rank traces; built on first use).
+  std::vector<std::unique_ptr<task::TaskGraph>> serial_dags_;
   std::unique_ptr<task::TaskScheduler> scheduler_;
   /// Flat DAG of index-range tasks running range_fn_ (see parallel_for()).
   std::unique_ptr<task::TaskGraph> range_dag_;
@@ -463,6 +466,14 @@ private:
   /// @return (N_Omega, |group set s|, N) angular flux of unit `local` from
   /// group set s's sampler.
   torch::Tensor sampled_patch_psi(size_t s, size_t local) const;
+
+  /// @brief Sampled transport with store_angular_flux: fill every patch's
+  /// psi from the samplers' last flux, once at the end of an outer iteration
+  /// or of a sweep() step (not after every transport solve). Its time counts
+  /// in sampling_timings()["angular_flux"]; outer_iterations() adds it to
+  /// the solve time.
+  /// @return Its wall seconds (0 when nothing is stored).
+  double store_sampled_angular_flux();
 
   /// @brief Sets the ATen intra-op thread count for a scope (0 leaves it)
   /// and restores it on exit, also when a task throws.

@@ -61,7 +61,8 @@ def _server(fissile):
     )
     mat.total = torch.tensor([0.6, 1.4], dtype=DTYPE)
     mat.absorption = torch.tensor([0.02, 0.3], dtype=DTYPE)
-    mat.scatter_gtg = torch.tensor([[[0.55, 0.03], [0.0, 1.1]]], dtype=DTYPE)
+    # [to, from]: group 0 scatters 0.55 within and 0.03 down to group 1
+    mat.scatter_gtg = torch.tensor([[[0.55, 0.0], [0.03, 1.1]]], dtype=DTYPE)
     mat.finalize()
     server.add_material(mat)
     server.finalize()
