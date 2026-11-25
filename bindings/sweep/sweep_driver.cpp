@@ -378,6 +378,12 @@ static void register_SweepDriver_impl(
       "Angular flux of a patch as a State in the solver's own form: the full "
       "sweep's dense State (a view, valid until the next solve) or the "
       "sampler's low-rank State narrowed to the patch (one group set).")
+    .def_property_readonly("num_angular_states",
+      &SweepDriver::num_angular_states,
+      "Angular-flux States per patch (group sets of sampled transport; 1 for "
+      "the full sweep).")
+    .def("angular_groups", &SweepDriver::angular_groups, py::arg("set"),
+      "Global groups of angular-flux State `set`, in its energy order.")
     .def("get_dense_angular_flux", &SweepDriver::get_dense_angular_flux,
       py::arg("gid"),
       "Angular flux (*angular_modes, *ctrlpts_grid, G) in TT core order, "

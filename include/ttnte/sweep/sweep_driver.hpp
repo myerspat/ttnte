@@ -969,6 +969,27 @@ public:
   /// solve has several group sets (get_angular_flux(gid, set)).
   linalg::State get_angular_flux(int64_t gid) const;
 
+  /// @return The number of angular-flux States per patch: one per group set
+  /// for sampled transport, one (every group, dense) for the full sweep.
+  size_t num_angular_states() const noexcept
+  {
+    return sampled_transport() ? samplers_.size() : 1;
+  }
+
+  /// @return The (global) groups of angular-flux State `set`, in the order
+  /// of its `energy` index.
+  std::vector<int64_t> angular_groups(size_t set) const
+  {
+    if (sampled_transport())
+      return group_indices_.at(set);
+    if (set != 0)
+      throw utils::runtime_error(
+        "ttnte::sweep::SweepSolver::angular_groups", "The full sweep: set 0");
+    std::vector<int64_t> all(num_groups_);
+    std::iota(all.begin(), all.end(), 0);
+    return all;
+  }
+
   /// @return Group set `set`'s angular flux of a patch (sampled transport:
   /// that set's sampler; the full sweep: set 0 only, every group).
   linalg::State get_angular_flux(int64_t gid, size_t set) const;
