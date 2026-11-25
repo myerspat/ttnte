@@ -235,13 +235,13 @@ def test_angular_flux_stored_kept_and_released():
     )
     plain = _solve(2, True, TransportSolve.GALERKIN)
     for gid in exact.local_gids:
-        ref = exact.get_angular_flux(gid)
-        assert rel(stored.get_angular_flux(gid), ref) < 1e-4
-        assert rel(kept.get_angular_flux(gid), ref) < 1e-4
+        ref = exact.get_dense_angular_flux(gid)
+        assert rel(stored.get_dense_angular_flux(gid), ref) < 1e-4
+        assert rel(kept.get_dense_angular_flux(gid), ref) < 1e-4
     assert kept.get_galerkin(0).holds_flux
     assert not plain.get_galerkin(0).holds_flux
-    with pytest.raises(RuntimeError, match="galerkin.keep_angular_flux"):
-        plain.get_angular_flux(plain.local_gids[0])
+    with pytest.raises(RuntimeError, match="keep_angular_flux"):
+        plain.get_dense_angular_flux(plain.local_gids[0])
     with pytest.raises(RuntimeError, match="No Galerkin sampler"):
         exact.get_galerkin()
 

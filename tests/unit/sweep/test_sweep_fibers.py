@@ -30,7 +30,7 @@ def _solved(num_dim, reflective, threads=1, **kw):
 def _psi(sw):
     """(N_Omega, G, fiber_length) angular flux of the last sweep."""
     nd = sw.ordinates.shape[0]
-    blocks = [sw.get_angular_flux(gid) for gid in sw.local_gids]
+    blocks = [sw.get_dense_angular_flux(gid) for gid in sw.local_gids]
     return torch.cat([b.reshape(nd, -1, G).permute(0, 2, 1) for b in blocks], 2)
 
 

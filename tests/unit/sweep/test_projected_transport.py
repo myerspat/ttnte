@@ -298,7 +298,7 @@ def _final_fibers(sw):
     nd, G_all = sw.ordinates.shape[0], G
     out = torch.zeros(nd, G_all, sw.fiber_length)
     for k, gid in enumerate(sw.local_gids):
-        psi = sw.get_angular_flux(gid)
+        psi = sw.get_dense_angular_flux(gid)
         n = psi.numel() // (nd * G_all)
         off = sw.fiber_offsets[k]
         out[:, :, off : off + n] = psi.reshape(nd, n, G_all).transpose(1, 2)

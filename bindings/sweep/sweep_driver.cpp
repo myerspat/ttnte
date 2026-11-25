@@ -366,8 +366,22 @@ static void register_SweepDriver_impl(
       "Scalar flux coefficients (*ctrlpts_grid, G).")
     .def("get_moments", &SweepDriver::get_moments, py::arg("gid"),
       "Flux moments (num_moments, G, N).")
-    .def("get_angular_flux", &SweepDriver::get_angular_flux, py::arg("gid"),
-      "Angular flux (*angular_modes, *ctrlpts_grid, G) in TT core order.")
+    .def("get_angular_flux",
+      py::overload_cast<int64_t, size_t>(
+        &SweepDriver::get_angular_flux, py::const_),
+      py::arg("gid"), py::arg("set"),
+      "Group set `set`'s angular flux of a patch as a State (sampled: a view "
+      "of that set's low-rank flux; full sweep: set 0, every group, dense).")
+    .def("get_angular_flux",
+      py::overload_cast<int64_t>(&SweepDriver::get_angular_flux, py::const_),
+      py::arg("gid"),
+      "Angular flux of a patch as a State in the solver's own form: the full "
+      "sweep's dense State (a view, valid until the next solve) or the "
+      "sampler's low-rank State narrowed to the patch (one group set).")
+    .def("get_dense_angular_flux", &SweepDriver::get_dense_angular_flux,
+      py::arg("gid"),
+      "Angular flux (*angular_modes, *ctrlpts_grid, G) in TT core order, "
+      "dense (the explicit conversion).")
     .def("get_discretization", &SweepDriver::get_discretization, py::arg("gid"))
     .def("assemble_dense_operator", &SweepDriver::assemble_dense_operator,
       py::arg("gid"),

@@ -123,7 +123,7 @@ def balance_residual(sw, mesh, fills):
     source = None
     for k, block in enumerate(mesh.blocks):
         disc = sw.get_discretization(block.gid)
-        psi = sw.get_angular_flux(block.gid).reshape(D, disc.num_dofs, G)
+        psi = sw.get_dense_angular_flux(block.gid).reshape(D, disc.num_dofs, G)
         integral = disc.basis_integral
         sigma = fills[k % 2].total
         total -= torch.einsum("v,dvg->dg", integral, psi) * sigma
@@ -208,7 +208,9 @@ def test_native_quadrature_would_not_conserve():
     shared = sw.get_discretization(block.gid)
     native = PatchDiscretization(block)
     omega = sw.ordinates
-    psi = sw.get_angular_flux(block.gid).reshape(omega.shape[0], shared.num_dofs, G)
+    psi = sw.get_dense_angular_flux(block.gid).reshape(
+        omega.shape[0], shared.num_dofs, G
+    )
     for dim in range(2):
         for up in (False, True):
             if block.get_boundary_info(dim, up).type != BoundaryType.INTERNAL:
@@ -245,6 +247,6 @@ def test_band_ordering_narrows_band_and_matches_dense():
     assert disc.kl < disc.shape[0] * disc.shape[1] * 3
     dense = solve(build(tall(), fills), xs, 3, LocalSolverType.DENSE_LU)
     for block in mesh.blocks:
-        a = sw.get_angular_flux(block.gid)
-        b = dense.get_angular_flux(block.gid)
+        a = sw.get_dense_angular_flux(block.gid)
+        b = dense.get_dense_angular_flux(block.gid)
         assert ((a - b).norm() / b.norm()).item() < 1e-11

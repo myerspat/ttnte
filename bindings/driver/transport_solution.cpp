@@ -43,9 +43,22 @@ static void register_TransportSolution_impl(
       "Hold one laid-out field over every local patch: `ranges` lists "
       "(gid, first dof, number of dofs) along its `space` index.",
       py::arg("field"), py::arg("ranges"))
+    .def("set_global_fields", &TransportSolution::set_global_fields,
+      "Hold one laid-out field per group set over every local patch: "
+      "`groups` lists each set's global groups (energy order), `ranges` "
+      "(gid, first dof, number of dofs) along `space`.",
+      py::arg("fields"), py::arg("groups"), py::arg("ranges"))
     .def_property_readonly("is_global", &TransportSolution::is_global)
-    .def_property_readonly("global_field", &TransportSolution::get_global_field,
-      py::return_value_policy::reference_internal)
+    .def_property_readonly(
+      "num_global_fields", &TransportSolution::num_global_fields)
+    .def_property_readonly(
+      "global_field",
+      [](const TransportSolution& s) { return s.get_global_field(0); },
+      "Group set 0's global field (global mode).")
+    .def("get_global_field", &TransportSolution::get_global_field,
+      py::arg("set") = 0)
+    .def("get_global_groups", &TransportSolution::get_global_groups,
+      py::arg("set") = 0)
     .def_property_readonly("global_space", &TransportSolution::get_global_space)
     .def("local_gids", &TransportSolution::local_gids)
     .def("get_canonical_field", &TransportSolution::get_canonical_field,
@@ -66,10 +79,18 @@ static void register_TransportSolution_impl(
       "is untouched. Works on either the raw angular flux or a "
       "compute_scalar_flux()'d solution.",
       py::arg("group"), py::call_guard<py::gil_scoped_release>())
-    .def("get_local_field", &TransportSolution::get_local_field,
+    .def("get_local_field",
+      py::overload_cast<int64_t, size_t>(
+        &TransportSolution::get_local_field, py::const_),
+      "Group set `set`'s field of a local patch (a view of its global "
+      "field).",
+      py::arg("gid"), py::arg("set"))
+    .def("get_local_field",
+      py::overload_cast<int64_t>(
+        &TransportSolution::get_local_field, py::const_),
       "Get this rank's own local field for a GID (no MPI), as stored: a view "
-      "of the global field in global mode. Call .to_dense() on the result "
-      "for a dense tensor.",
+      "of the global field in global mode (one group set). Call .to_dense() "
+      "on the result for a dense tensor.",
       py::arg("gid"))
     .def("compute_errors", &TransportSolution::compute_errors,
       "Per-patch, per-energy-group relative L2 error against a reference "

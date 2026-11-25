@@ -35,7 +35,7 @@ def make_solved(problem: str, num_groups: int):
     gids = reference.local_gids()
     psi, canonical, modes = {}, {}, None
     for gid in gids:
-        p = sw.get_angular_flux(gid)  # (n_polar, n_azimuthal, *ctrlpts, G)
+        p = sw.get_dense_angular_flux(gid)  # (n_polar, n_azimuthal, *ctrlpts, G)
         canonical[gid] = p.clone()
         modes = list(p.shape[:2])
         G = p.shape[-1]
@@ -177,7 +177,8 @@ def test_patch_views_and_canonical_fields(solved):
             # A dense field stays dense in the fixed order too
             assert sol.get_canonical_field(gid).is_dense == ("engine" in name)
             close(
-                flat(sol.get_canonical_field(gid)), flat(s["ref"].get_local_field(gid))
+                flat(sol.get_canonical_field(gid)),
+                flat(s["ref"].get_canonical_field(gid)),
             )
 
 
@@ -192,9 +193,12 @@ def test_scalar_flux_and_group_selection(solved):
         assert phi.is_global == sol.is_global and g1.is_global == sol.is_global
         for gid in s["gids"]:
             close(
-                flat(phi.get_canonical_field(gid)), flat(phi_ref.get_local_field(gid))
+                flat(phi.get_canonical_field(gid)),
+                flat(phi_ref.get_canonical_field(gid)),
             )
-            close(flat(g1.get_canonical_field(gid)), flat(g1_ref.get_local_field(gid)))
+            close(
+                flat(g1.get_canonical_field(gid)), flat(g1_ref.get_canonical_field(gid))
+            )
 
 
 def test_error_norms_against_the_fixed_order_solution(solved):

@@ -1,5 +1,6 @@
-"""The stored angular flux of the sampled solvers (store_angular_flux): filled once from
-the samplers' flux, at the end of an outer iteration and of a sweep() step, it
+"""The stored angular flux of the sampled solvers (store_angular_flux) is the samplers'
+own low-rank flux, kept after a solve or a sweep() step (no dense psi): as a State in
+the sampler's layout, one global field per group set in the solution, and, densified, it
 integrates to the scalar flux of the same transport solves."""
 
 import pytest
@@ -12,7 +13,7 @@ from .problems import driver, quadrature, quarter_circle
 
 
 def integrated(sw, gid):
-    psi = sw.get_angular_flux(gid)  # (n_polar, n_azimuthal, *ctrlpts, G)
+    psi = sw.get_dense_angular_flux(gid)  # (n_polar, n_azimuthal, *ctrlpts, G)
     w = sw.weights.reshape(psi.shape[0], psi.shape[1])
     return torch.einsum("ab,ab...->...", w, psi)
 
@@ -38,7 +39,13 @@ def test_stored_flux_integrates_to_the_scalar_flux(transport, step):
     else:
         sw.solve_fixed_source()
         assert sw.converged
-    assert "angular_flux" in sw.sampling_timings
+    # The solver's own form: a laid-out low-rank State, no dense psi
+    state = sw.get_angular_flux(sw.local_gids[0])
+    assert state.is_tt and state.layout is not None
+    if step == "solve":
+        assert "solution" in sw.solve_timings  # building it is timed
+        sol = sw.build_solution()
+        assert sol.is_global and sol.num_global_fields == 1
     for gid in sw.local_gids:
         phi = sw.get_scalar_flux(gid)
         assert phi.abs().max() > 0

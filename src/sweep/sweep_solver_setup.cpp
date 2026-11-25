@@ -1023,7 +1023,9 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
     }
     P.factor_ready.assign(
       P.factors.defined() ? num_directions * num_groups_ : 0, 0);
-    P.psi = config_.store_angular_flux
+    // Dense psi only for the full sweep: sampled transport keeps its own
+    // low-rank flux (SampledTransport::flux_state())
+    P.psi = config_.store_angular_flux && !sampled_transport()
               ? torch::zeros({num_directions, num_groups_, N}, torch::kFloat64)
               : torch::Tensor();
   }

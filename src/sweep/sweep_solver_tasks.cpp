@@ -171,31 +171,6 @@ SweepBlock SweepSolver::make_block(const std::vector<int64_t>& directions,
   return block;
 }
 
-double SweepSolver::store_sampled_angular_flux()
-{
-  if (!config_.store_angular_flux || !sampled_transport())
-    return 0.0;
-  // Each set's sampler holds the flux of its last transport solve (the one
-  // the per-solve evaluation used to leave in psi). Evaluated at every
-  // direction and dof on the samplers' threads, as in sampled_group_set
-  auto t0 = std::chrono::steady_clock::now();
-  const int64_t solver_threads = std::max<int64_t>(1, config_.num_threads);
-  ThreadCountGuard threads(
-    config_.sampling_threads > 0
-      ? std::min(config_.sampling_threads, solver_threads)
-      : solver_threads);
-  for (size_t s = 0; s < samplers_.size(); s++) {
-    const auto group_index = torch::tensor(group_indices_[s], torch::kInt64);
-    for (size_t i = 0; i < patches_.size(); i++)
-      patches_[i].psi.index_copy_(1, group_index, sampled_patch_psi(s, i));
-  }
-  const double seconds =
-    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
-      .count();
-  sampling_timings_["angular_flux"] += seconds;
-  return seconds;
-}
-
 torch::Tensor SweepSolver::sampled_patch_psi(size_t s, size_t local) const
 {
   std::vector<int64_t> dirs(omega_.size(0)), groups(group_indices_[s].size()),
@@ -464,8 +439,8 @@ void SweepSolver::sampled_group_set(size_t s)
   // The iteration has what it needs (moments, traces): the sampler may now
   // compress the flux it keeps or stores (GALERKIN: svd_tol)
   sampler.compress();
-  // (The stored angular flux, if any, is evaluated once after the outer
-  // iteration: store_sampled_angular_flux)
+  // (A stored angular flux is the sampler's held flux itself: no dense
+  // psi is formed)
 
   // Restore torch's thread count before the bookkeeping
   threads.reset();
@@ -774,8 +749,6 @@ void SweepSolver::sweep()
     transport_group_set(s);
     commit_group_set(s);
   }
-  // A step leaves the stored angular flux of its own transport solves
-  store_sampled_angular_flux();
 }
 
 int64_t SweepSolver::num_tasks() const noexcept

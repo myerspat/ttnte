@@ -67,7 +67,7 @@ def test_fibers_with_sylvester():
     fibers = sw.sweep_fibers([(list(range(nd)), list(range(G)))]).reshape(nd, G, -1)
     psi = torch.cat(
         [
-            sw.get_angular_flux(g).reshape(nd, -1, G).permute(0, 2, 1)
+            sw.get_dense_angular_flux(g).reshape(nd, -1, G).permute(0, 2, 1)
             for g in sw.local_gids
         ],
         2,

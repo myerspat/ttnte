@@ -84,7 +84,11 @@ struct SweepConfig {
   /// Local patch solver (SYLVESTER: the structured solvers where the patch
   /// separates, banded LU elsewhere).
   LocalSolverType local_solver = LocalSolverType::SYLVESTER;
-  /// Keep the full angular flux of every patch (N_Omega x G x N per patch).
+  /// Keep the angular flux, in the solver's own form: the full sweep's
+  /// dense psi of every patch (N_Omega x G x N per patch); sampled transport
+  /// (CROSS, GALERKIN) the samplers' low-rank flux, kept after the solve (no
+  /// dense psi is formed). The solution (build_solution()) and
+  /// get_angular_flux() hold it as it is; get_dense_angular_flux() densifies.
   /// When false only the flux moments and the face traces needed by the
   /// sweep (interfaces and reflective faces) are stored.
   bool store_angular_flux = false;
@@ -219,10 +223,10 @@ struct SweepConfig {
   /// full sweep). Its moments and traces replace the sampler's, and the
   /// scalar-flux change (and the change in k) is reported as the
   /// certification error. The only check that sees every (direction, group)
-  /// pair; off by default. The angular flux follows the certification only
-  /// with store_angular_flux: a sampler's kept low-rank flux
-  /// (keep_angular_flux) is the one from before it, so get_angular_flux()
-  /// from it differs from the certified moments by the certification error.
+  /// pair; off by default. The angular flux does not follow it: the
+  /// samplers' kept low-rank flux (store_angular_flux or keep_angular_flux)
+  /// is the one from before it, so get_angular_flux() differs from the
+  /// certified moments by the certification error.
   bool certify = false;
   /// One thread and no cross-rank traces: run the full sweep's chunks in a
   /// fixed order (one task) instead of through the task graph, so the

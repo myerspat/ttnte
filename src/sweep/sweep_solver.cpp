@@ -22,12 +22,55 @@ typename SweepSolver::Solution::Ptr SweepSolver::make_solution(
     eigenvalue_mode_ ? std::optional<double>(k_) : std::nullopt, angular);
   solution->set_iteration_counts(
     static_cast<int>(num_iterations_), static_cast<int>(num_iterations_));
-  for (const auto& P : patches_) {
-    auto dense = angular ? get_angular_flux(P.gid) : get_scalar_flux(P.gid);
-    solution->add_local_patch(P.gid,
-      linalg::State(linalg::TTEngine::from_dense(dense, SOLUTION_TT_EPS)));
+  if (angular && sampled_transport()) {
+    // The samplers' own low-rank fluxes, one global State per group set
+    // over every local patch's dofs (fiber order)
+    std::vector<linalg::State> fields;
+    for (size_t s = 0; s < samplers_.size(); s++) {
+      if (!samplers_[s]->holds_flux())
+        throw utils::runtime_error(ctx("make_solution"),
+          "No low-rank flux held: set store_angular_flux (or the sampler's "
+          "keep_angular_flux)");
+      fields.push_back(samplers_[s]->flux_state());
+    }
+    std::vector<std::tuple<int64_t, int64_t, int64_t>> ranges;
+    for (size_t i = 0; i < patches_.size(); i++)
+      ranges.emplace_back(
+        patches_[i].gid, fiber_offsets_[i], patches_[i].disc->num_dofs());
+    solution->set_global_fields(std::move(fields), group_indices_, ranges);
+    return solution;
+  }
+  for (size_t i = 0; i < patches_.size(); i++) {
+    const auto& P = patches_[i];
+    if (angular) {
+      if (!P.psi.defined())
+        throw utils::runtime_error(ctx("make_solution"),
+          "The angular flux is only kept with store_angular_flux = true");
+      // The full sweep's angular flux as it is: dense (a copy)
+      solution->add_local_patch(P.gid, dense_patch_state(i, true));
+    } else {
+      solution->add_local_patch(
+        P.gid, linalg::State(linalg::TTEngine::from_dense(
+                 get_scalar_flux(P.gid), SOLUTION_TT_EPS)));
+    }
   }
   return solution;
+}
+
+linalg::State SweepSolver::dense_patch_state(size_t local, bool copy) const
+{
+  using tensor::Index;
+  const auto& P = patches_.at(local);
+  const auto modes = angular_modes();
+  tensor::Layout::Core angles {Index::polar(modes[0])};
+  if (modes.size() > 1)
+    angles.push_back(Index::azimuthal(modes[1]));
+  tensor::Layout layout(
+    {angles, {Index::energy(num_groups_)}, {Index::space(P.disc->num_dofs())}});
+  // psi is (directions, groups, dofs), directions polar major (the TT core
+  // order of angular_modes())
+  return linalg::State(
+    linalg::DenseEngine(copy ? P.psi.clone() : P.psi), std::move(layout));
 }
 
 std::vector<double> SweepSolver::scalar_flux_snapshot() const
@@ -198,9 +241,6 @@ void SweepSolver::outer_iterations(double k_tol)
     }
   }
   num_iterations_ = std::min<int64_t>(it, config_.max_iter);
-  // Before certify(): its exact solve overwrites the stored angular flux.
-  // Part of the solve: the result the caller asked for
-  solve_seconds_ += store_sampled_angular_flux();
   if (config_.certify && sampled_transport()) {
     certify();
     if (verbose) {
@@ -214,8 +254,9 @@ void SweepSolver::outer_iterations(double k_tol)
                 << std::endl;
     }
   }
+  // A stored angular flux of sampled transport is the samplers' own: kept
   for (auto& sampler : samplers_)
-    if (!sampler->keeps_flux())
+    if (!sampler->keeps_flux() && !config_.store_angular_flux)
       sampler->release();
   if (verbose) {
     std::cout << "-- " << (converged_ ? "Converged!" : "Failed to Converge!")
@@ -283,7 +324,7 @@ typename SweepSolver::Solution::Ptr SweepSolver::solve_fixed_source()
   eigenvalue_mode_ = false;
   reset_state(false);
   outer_iterations(0.0);
-  return config_.build_solution ? build_solution() : nullptr;
+  return timed_solution();
 }
 
 typename SweepSolver::Solution::Ptr SweepSolver::solve_eigenvalue(double k_tol)
@@ -300,7 +341,7 @@ typename SweepSolver::Solution::Ptr SweepSolver::solve_eigenvalue(double k_tol)
   eigenvalue_mode_ = true;
   reset_state(true);
   outer_iterations(k_tol);
-  return config_.build_solution ? build_solution() : nullptr;
+  return timed_solution();
 }
 
 torch::Tensor SweepSolver::get_scalar_flux(int64_t gid) const
@@ -311,22 +352,69 @@ torch::Tensor SweepSolver::get_scalar_flux(int64_t gid) const
   return P.moments[0].transpose(0, 1).reshape(shape).contiguous();
 }
 
-torch::Tensor SweepSolver::get_angular_flux(int64_t gid) const
+typename SweepSolver::Solution::Ptr SweepSolver::timed_solution()
+{
+  if (!config_.build_solution)
+    return nullptr;
+  // Building the result (the low-rank or dense solution, no arithmetic)
+  // is part of the solve
+  const auto t0 = std::chrono::steady_clock::now();
+  auto solution = build_solution();
+  const double seconds =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+      .count();
+  solve_seconds_ += seconds;
+  solve_timings_["solution"] += seconds;
+  return solution;
+}
+
+linalg::State SweepSolver::get_angular_flux(int64_t gid) const
+{
+  if (sampled_transport() && samplers_.size() > 1)
+    throw utils::runtime_error(ctx("get_angular_flux"),
+      std::to_string(samplers_.size()) +
+        " group sets: name one, get_angular_flux(gid, set)");
+  return get_angular_flux(gid, 0);
+}
+
+linalg::State SweepSolver::get_angular_flux(int64_t gid, size_t set) const
+{
+  const size_t local = gid_to_local_.at(gid);
+  const auto& P = patches_.at(local);
+  if (sampled_transport()) {
+    if (set >= samplers_.size())
+      throw utils::runtime_error(
+        ctx("get_angular_flux"), "No group set " + std::to_string(set));
+    if (!samplers_[set]->holds_flux())
+      throw utils::runtime_error(ctx("get_angular_flux"),
+        "No low-rank flux held: set store_angular_flux (or the sampler's "
+        "keep_angular_flux)");
+    return samplers_[set]->flux_state().narrow(
+      tensor::Dimension::SPACE, fiber_offsets_[local], P.disc->num_dofs());
+  }
+  if (set != 0)
+    throw utils::runtime_error(ctx("get_angular_flux"),
+      "The full sweep's angular flux holds every group: set 0");
+  if (!P.psi.defined())
+    throw utils::runtime_error(ctx("get_angular_flux"),
+      "The angular flux is only kept with store_angular_flux = true");
+  return dense_patch_state(local, false);
+}
+
+torch::Tensor SweepSolver::get_dense_angular_flux(int64_t gid) const
 {
   const size_t local = gid_to_local_.at(gid);
   const auto& P = patches_.at(local);
   torch::Tensor psi = P.psi;
   if (!psi.defined()) {
-    // Samplers that kept their low-rank flux evaluate the patch's from it
+    // Samplers that hold their low-rank flux evaluate the patch's from it
     const bool held =
       !samplers_.empty() && std::all_of(samplers_.begin(), samplers_.end(),
                               [](const auto& c) { return c->holds_flux(); });
     if (!held) {
-      throw utils::runtime_error(ctx("get_angular_flux"),
-        "The angular flux is only kept with store_angular_flux = true, or "
-        "from the low-rank flux with transport = CROSS and "
-        "cross.keep_angular_flux = true (GALERKIN: "
-        "galerkin.keep_angular_flux)");
+      throw utils::runtime_error(ctx("get_dense_angular_flux"),
+        "The angular flux is only kept with store_angular_flux = true (or "
+        "the samplers' keep_angular_flux)");
     }
     psi = torch::empty(
       {omega_.size(0), num_groups_, P.disc->num_dofs()}, torch::kFloat64);

@@ -228,7 +228,7 @@ def test_solver_variants_agree():
         assert _rel_diff({g: other.get_scalar_flux(g) for g in range(4)}, ref) < 1e-12
     # Angular flux integrates to the scalar flux
     other = _sweep(_quarter_circle(fills, 3, False), xs, qset, store_angular_flux=True)
-    psi = other.get_angular_flux(0)
+    psi = other.get_dense_angular_flux(0)
     w = other.weights.reshape(psi.shape[0], psi.shape[1])
     phi = torch.einsum("ab,ab...->...", w, psi)
     assert torch.allclose(phi, other.get_scalar_flux(0), rtol=1e-12, atol=1e-14)

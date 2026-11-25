@@ -463,17 +463,19 @@ private:
   /// @return The current flux, angular or scalar, as a TransportSolution.
   typename Solution::Ptr make_solution(bool angular) const;
 
+  /// @return build_solution() if config.build_solution, timed into the
+  /// solve time (solve_timings()["solution"]); else nullptr.
+  typename Solution::Ptr timed_solution();
+
   /// @return (N_Omega, |group set s|, N) angular flux of unit `local` from
   /// group set s's sampler.
   torch::Tensor sampled_patch_psi(size_t s, size_t local) const;
 
-  /// @brief Sampled transport with store_angular_flux: fill every patch's
-  /// psi from the samplers' last flux, once at the end of an outer iteration
-  /// or of a sweep() step (not after every transport solve). Its time counts
-  /// in sampling_timings()["angular_flux"]; outer_iterations() adds it to
-  /// the solve time.
-  /// @return Its wall seconds (0 when nothing is stored).
-  double store_sampled_angular_flux();
+  /// @return Patch `local`'s stored angular flux (full sweep) as a dense
+  /// State, axes (directions, groups, dofs) laid out
+  /// polar[,azimuthal]|energy|space; a copy with `copy`, else a view of
+  /// the solver's buffer (overwritten by the next solve).
+  linalg::State dense_patch_state(size_t local, bool copy) const;
 
   /// @brief Sets the ATen intra-op thread count for a scope (0 leaves it)
   /// and restores it on exit, also when a task throws.
@@ -930,15 +932,21 @@ public:
 
   /// @brief Wrap the current flux in a TransportSolution so the existing
   /// error and comparison tooling applies: angular if it is stored
-  /// (config.store_angular_flux), scalar otherwise.
+  /// (config.store_angular_flux), scalar otherwise. The angular solution is
+  /// the solver's own form, without arithmetic: sampled transport holds one
+  /// global State per group set (SampledTransport::flux_state(), every
+  /// local patch's dofs along `space`); the full sweep one dense State per
+  /// patch (a copy of its buffer). The scalar solution is TT-compressed per
+  /// patch.
   typename Solution::Ptr build_solution() const
   {
     return make_solution(config_.store_angular_flux);
   }
 
-  /// @brief The solution with its angular dependence, from the stored
-  /// angular flux or, with transport = CROSS and cross.keep_angular_flux, from
-  /// the TT of the last transport solve (e.g. for particle balances).
+  /// @brief The solution with its angular dependence (as build_solution()
+  /// with store_angular_flux): the full sweep's stored angular flux, or the
+  /// samplers' held low-rank flux (kept with store_angular_flux or their
+  /// keep_angular_flux).
   typename Solution::Ptr angular_solution() const
   {
     return make_solution(true);
@@ -953,9 +961,22 @@ public:
     return patches_.at(gid_to_local_.at(gid)).moments;
   }
 
-  /// @return The angular flux of a patch in the TT core order,
-  /// (*angular_modes, *ctrlpts_grid, G).
-  torch::Tensor get_angular_flux(int64_t gid) const;
+  /// @return The angular flux of a patch in the solver's own form: the full
+  /// sweep's dense State (a view of its buffer, valid until the next solve),
+  /// or the sampler's low-rank State narrowed to the patch's dofs (a view).
+  /// @throws std::runtime_error If no angular flux is kept
+  /// (store_angular_flux, or the samplers' keep_angular_flux), or a sampled
+  /// solve has several group sets (get_angular_flux(gid, set)).
+  linalg::State get_angular_flux(int64_t gid) const;
+
+  /// @return Group set `set`'s angular flux of a patch (sampled transport:
+  /// that set's sampler; the full sweep: set 0 only, every group).
+  linalg::State get_angular_flux(int64_t gid, size_t set) const;
+
+  /// @return The angular flux of a patch as a dense tensor in the TT core
+  /// order, (*angular_modes, *ctrlpts_grid, G): the explicit dense
+  /// conversion (sampled transport: every group set evaluated).
+  torch::Tensor get_dense_angular_flux(int64_t gid) const;
 
   /// @return The factored angular mode sizes (TT core order).
   std::vector<int64_t> angular_modes() const;

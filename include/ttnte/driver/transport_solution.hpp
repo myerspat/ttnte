@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -116,11 +117,13 @@ private:
   /// GID -> this rank's local field. Only contains entries for GIDs local to
   /// this rank. Empty in global mode.
   std::unordered_map<int64_t, linalg::State> local_fields_;
-  /// Global mode: one laid-out State over every local patch (undefined in
-  /// per-patch mode).
-  linalg::State global_field_;
-  /// Global mode: GID -> (first dof, number of dofs) along global_field_'s
-  /// `space` index.
+  /// Global mode: per group set, one laid-out State over every local patch
+  /// (empty in per-patch mode), and the set's (global) groups, in the order
+  /// of its `energy` index.
+  std::vector<linalg::State> global_fields_;
+  std::vector<std::vector<int64_t>> global_groups_;
+  /// Global mode: GID -> (first dof, number of dofs) along the global
+  /// fields' `space` index (the same for every set).
   std::unordered_map<int64_t, std::pair<int64_t, int64_t>> global_space_;
   /// The angular quadrature set used to assemble the originating solve, for
   /// compute_scalar_flux(). Null if unavailable (e.g. assemble() was never
@@ -687,53 +690,100 @@ public:
   /// field.
   void add_local_patch(int64_t gid, linalg::State field)
   {
-    if (global_field_.defined()) {
+    if (!global_fields_.empty()) {
       throw utils::runtime_error(*this, error_context("add_local_patch"),
-        "This solution holds a global field");
+        "This solution holds global fields");
     }
     local_fields_[gid] = std::move(field);
   }
 
-  /// @brief Hold one laid-out field over every local patch (global mode),
-  /// replacing any per-patch fields.
-  /// @param field A State whose layout has a `space` index.
-  /// @param ranges (GID, first dof, number of dofs) of every local patch
-  /// along `space`; the ranges must not overlap. Each patch's dofs are its
-  /// control points, row-major.
-  /// @throws ttnte::utils::runtime_error If the field has no layout or no
-  /// `space` index, or a range is out of bounds or overlaps another.
+  /// @brief Hold one laid-out field over every local patch and every group
+  /// (global mode), replacing any per-patch fields. See set_global_fields().
   void set_global_field(linalg::State field,
     const std::vector<std::tuple<int64_t, int64_t, int64_t>>& ranges)
   {
-    const auto& layout = field.get_layout();
-    if (!layout.has_value() || !layout->contains(tensor::Dimension::SPACE)) {
-      throw utils::runtime_error(*this, error_context("set_global_field"),
-        "A global field needs a layout with a `space` index");
+    set_global_fields({std::move(field)}, {}, ranges);
+  }
+
+  /// @brief Hold laid-out fields over every local patch (global mode), one
+  /// per group set, replacing any per-patch fields.
+  /// @param fields One State per group set, each with a layout holding a
+  /// `space` index (all of one size) and an `energy` index.
+  /// @param groups Each set's global groups, in the order of its `energy`
+  /// index, disjoint; empty: one field over groups 0 ... G - 1.
+  /// @param ranges (GID, first dof, number of dofs) of every local patch
+  /// along `space`; the ranges must not overlap. Each patch's dofs are its
+  /// control points, row-major.
+  /// @throws ttnte::utils::runtime_error If a field has no layout, `space`
+  /// or `energy`, the sets' groups or sizes disagree, or a range is out of
+  /// bounds or overlaps another.
+  void set_global_fields(std::vector<linalg::State> fields,
+    std::vector<std::vector<int64_t>> groups,
+    const std::vector<std::tuple<int64_t, int64_t, int64_t>>& ranges)
+  {
+    auto fail = [&](const std::string& msg) {
+      return utils::runtime_error(
+        *this, error_context("set_global_fields"), msg);
+    };
+    if (fields.empty())
+      throw fail("No fields");
+    auto size_of = [](const tensor::Layout& layout, tensor::Dimension d) {
+      for (const auto& idx : layout.indices())
+        if (idx.dimension() == d)
+          return idx.size();
+      return int64_t {-1};
+    };
+    int64_t space = -1;
+    std::vector<int64_t> energy;
+    for (const auto& field : fields) {
+      const auto& layout = field.get_layout();
+      if (!layout.has_value() || !layout->contains(tensor::Dimension::SPACE) ||
+          !layout->contains(tensor::Dimension::ENERGY))
+        throw fail("A global field needs a layout with `space` and `energy`");
+      const int64_t n = size_of(*layout, tensor::Dimension::SPACE);
+      if (space >= 0 && n != space)
+        throw fail("The global fields' `space` sizes differ");
+      space = n;
+      energy.push_back(size_of(*layout, tensor::Dimension::ENERGY));
     }
-    int64_t space = 0;
-    for (const auto& idx : layout->indices())
-      if (idx.dimension() == tensor::Dimension::SPACE)
-        space = idx.size();
+    if (groups.empty()) {
+      if (fields.size() != 1)
+        throw fail("Several fields need their groups");
+      groups.emplace_back(energy[0]);
+      std::iota(groups[0].begin(), groups[0].end(), 0);
+    }
+    if (groups.size() != fields.size())
+      throw fail("One group list per field");
+    std::vector<int64_t> all;
+    for (size_t k = 0; k < fields.size(); k++) {
+      if (static_cast<int64_t>(groups[k].size()) != energy[k])
+        throw fail("Field " + std::to_string(k) + " has " +
+                   std::to_string(energy[k]) + " groups, its list " +
+                   std::to_string(groups[k].size()));
+      all.insert(all.end(), groups[k].begin(), groups[k].end());
+    }
+    std::sort(all.begin(), all.end());
+    if (std::adjacent_find(all.begin(), all.end()) != all.end())
+      throw fail("The group sets overlap");
+
     std::vector<std::pair<int64_t, int64_t>> sorted;
     std::unordered_map<int64_t, std::pair<int64_t, int64_t>> by_gid;
     for (const auto& [gid, first, count] : ranges) {
       if (first < 0 || count < 1 || first + count > space ||
           !by_gid.emplace(gid, std::make_pair(first, count)).second) {
-        throw utils::runtime_error(*this, error_context("set_global_field"),
-          "Bad or repeated range for GID " + std::to_string(gid) + " in a " +
-            "`space` index of size " + std::to_string(space));
+        throw fail("Bad or repeated range for GID " + std::to_string(gid) +
+                   " in a `space` index of size " + std::to_string(space));
       }
       sorted.emplace_back(first, count);
     }
     std::sort(sorted.begin(), sorted.end());
     for (size_t i = 1; i < sorted.size(); i++) {
-      if (sorted[i].first < sorted[i - 1].first + sorted[i - 1].second) {
-        throw utils::runtime_error(*this, error_context("set_global_field"),
-          "The patches' `space` ranges overlap");
-      }
+      if (sorted[i].first < sorted[i - 1].first + sorted[i - 1].second)
+        throw fail("The patches' `space` ranges overlap");
     }
     local_fields_.clear();
-    global_field_ = std::move(field);
+    global_fields_ = std::move(fields);
+    global_groups_ = std::move(groups);
     global_space_ = std::move(by_gid);
   }
 
@@ -795,9 +845,11 @@ public:
     }
 
     auto result = derived(/*has_angular_dependence=*/false);
-    if (global_field_.defined()) {
-      // A global field stays global: one contraction for every patch
-      result->global_field_ = scalar_flux_of(global_field_);
+    if (!global_fields_.empty()) {
+      // Global fields stay global: one contraction per group set
+      for (const auto& field : global_fields_)
+        result->global_fields_.push_back(scalar_flux_of(field));
+      result->global_groups_ = global_groups_;
       result->global_space_ = global_space_;
       return result;
     }
@@ -824,11 +876,21 @@ public:
   Ptr select_group(int64_t group) const
   {
     auto result = derived(has_angular_dependence_);
-    if (global_field_.defined()) {
-      result->global_field_ =
-        global_field_.narrow(tensor::Dimension::ENERGY, group, 1);
-      result->global_space_ = global_space_;
-      return result;
+    if (!global_fields_.empty()) {
+      // The set holding the group: narrow its `energy` index
+      for (size_t k = 0; k < global_fields_.size(); k++) {
+        const auto& g = global_groups_[k];
+        auto it = std::find(g.begin(), g.end(), group);
+        if (it == g.end())
+          continue;
+        result->global_fields_.push_back(global_fields_[k].narrow(
+          tensor::Dimension::ENERGY, it - g.begin(), 1));
+        result->global_groups_ = {{0}};
+        result->global_space_ = global_space_;
+        return result;
+      }
+      throw utils::runtime_error(*this, error_context("select_group"),
+        "group " + std::to_string(group) + " is in no group set");
     }
 
     for (const auto& [gid, field] : local_fields_) {
@@ -1649,13 +1711,30 @@ public:
     return mesh_->get_gid2rank();
   }
 
-  /// @return Whether the fields are held as one global State.
-  bool is_global() const noexcept { return global_field_.defined(); }
+  /// @return Whether the fields are held as global States (one per group
+  /// set).
+  bool is_global() const noexcept { return !global_fields_.empty(); }
 
-  /// @return The global field (undefined in per-patch mode).
-  const linalg::State& get_global_field() const noexcept
+  /// @return The number of global fields (group sets; 0 in per-patch mode).
+  size_t num_global_fields() const noexcept { return global_fields_.size(); }
+
+  /// @return Group set `set`'s global field.
+  /// @throws ttnte::utils::runtime_error If there is no such set.
+  const linalg::State& get_global_field(size_t set = 0) const
   {
-    return global_field_;
+    if (set >= global_fields_.size())
+      throw utils::runtime_error(*this, error_context("get_global_field"),
+        "No global field " + std::to_string(set));
+    return global_fields_[set];
+  }
+
+  /// @return Group set `set`'s global groups, in its `energy` order.
+  const std::vector<int64_t>& get_global_groups(size_t set = 0) const
+  {
+    if (set >= global_groups_.size())
+      throw utils::runtime_error(*this, error_context("get_global_groups"),
+        "No global field " + std::to_string(set));
+    return global_groups_[set];
   }
 
   /// @return GID -> (first dof, number of dofs) along the global field's
@@ -1670,7 +1749,7 @@ public:
   std::vector<int64_t> local_gids() const
   {
     std::vector<int64_t> gids;
-    if (global_field_.defined()) {
+    if (!global_fields_.empty()) {
       for (const auto& [gid, range] : global_space_)
         gids.push_back(gid);
     } else {
@@ -1684,7 +1763,7 @@ public:
   /// @return Whether `gid` is local and holds a field.
   bool has_local_field(int64_t gid) const
   {
-    return global_field_.defined() ? global_space_.count(gid) > 0
+    return !global_fields_.empty() ? global_space_.count(gid) > 0
                                    : local_fields_.count(gid) > 0;
   }
 
@@ -1693,16 +1772,33 @@ public:
   /// to the patch's dofs, no copy when `space` leads its core), else the
   /// patch's State. Call .to_dense() on the result for a dense tensor.
   /// @param gid Global ID of the mesh block.
-  /// @throws ttnte::utils::runtime_error If GID is not local to this rank.
+  /// @throws ttnte::utils::runtime_error If GID is not local to this rank,
+  /// or the solution holds several group sets (get_local_field(gid, set)).
   linalg::State get_local_field(int64_t gid) const
   {
-    if (global_field_.defined()) {
+    if (global_fields_.size() > 1)
+      throw utils::runtime_error(*this, error_context("get_local_field"),
+        std::to_string(global_fields_.size()) +
+          " group sets: name one, get_local_field(gid, set)");
+    return get_local_field(gid, 0);
+  }
+
+  /// @brief Group set `set`'s field of a local patch in global mode (a view);
+  /// in per-patch mode, set 0 is the patch's State.
+  /// @throws ttnte::utils::runtime_error If GID is not local or there is no
+  /// such set.
+  linalg::State get_local_field(int64_t gid, size_t set) const
+  {
+    if (!global_fields_.empty()) {
+      if (set >= global_fields_.size())
+        throw utils::runtime_error(*this, error_context("get_local_field"),
+          "No group set " + std::to_string(set));
       auto it = global_space_.find(gid);
       if (it != global_space_.end()) {
-        return global_field_.narrow(
+        return global_fields_[set].narrow(
           tensor::Dimension::SPACE, it->second.first, it->second.second);
       }
-    } else {
+    } else if (set == 0) {
       auto it = local_fields_.find(gid);
       if (it != local_fields_.end())
         return it->second;
@@ -1723,10 +1819,46 @@ public:
   /// `space` index does not match the patch's control points.
   linalg::State get_canonical_field(int64_t gid) const
   {
+    if (global_fields_.empty()) {
+      linalg::State field = get_local_field(gid);
+      if (!field.get_layout().has_value())
+        return field;
+      auto dense = canonical_dense(gid, field);
+      if (field.is_dense())
+        return linalg::State(linalg::DenseEngine(dense));
+      return linalg::State(
+        linalg::TTEngine::from_dense(dense, CANONICAL_TT_EPS));
+    }
+    // Global: every set's groups placed at their global indices (energy is
+    // the last axis of the fixed order)
+    torch::Tensor full;
+    bool all_dense = true;
+    int64_t num_groups = 0;
+    for (const auto& g : global_groups_)
+      num_groups += static_cast<int64_t>(g.size());
+    for (size_t k = 0; k < global_fields_.size(); k++) {
+      auto field = get_local_field(gid, k);
+      all_dense = all_dense && field.is_dense();
+      auto piece = canonical_dense(gid, field);
+      if (!full.defined()) {
+        auto shape = piece.sizes().vec();
+        shape.back() = num_groups;
+        full = torch::zeros(shape, piece.options());
+      }
+      full.index_copy_(piece.dim() - 1,
+        torch::tensor(global_groups_[k], torch::kInt64), piece);
+    }
+    if (all_dense)
+      return linalg::State(linalg::DenseEngine(full));
+    return linalg::State(linalg::TTEngine::from_dense(full, CANONICAL_TT_EPS));
+  }
+
+  /// @return A laid-out field of patch `gid` densified in ttnte's fixed
+  /// order: (polar[, azimuthal], *control points, energy) (see
+  /// get_canonical_field()).
+  torch::Tensor canonical_dense(int64_t gid, const linalg::State& field) const
+  {
     using tensor::Dimension;
-    linalg::State field = get_local_field(gid);
-    if (!field.get_layout().has_value())
-      return field;
     const auto& layout = *field.get_layout();
     const auto block = local_block(gid);
     const int64_t ndim = block->get_ndim();
@@ -1765,12 +1897,7 @@ public:
       shape.push_back(block->get_ctrlpts_size(d));
     order.push_back(Dimension::ENERGY);
     shape.push_back(size_of(Dimension::ENERGY));
-
-    auto dense = field.to_dense(order).reshape(shape).contiguous();
-    // A dense field stays dense (axes reordered, no decomposition)
-    if (field.is_dense())
-      return linalg::State(linalg::DenseEngine(dense));
-    return linalg::State(linalg::TTEngine::from_dense(dense, CANONICAL_TT_EPS));
+    return field.to_dense(order).reshape(shape).contiguous();
   }
 };
 

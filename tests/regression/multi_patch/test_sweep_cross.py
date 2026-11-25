@@ -174,7 +174,7 @@ def test_patch_tts_match_angular_flux(num_dim):
         for c in cores[1:]:
             t = torch.tensordot(t, c, ([t.dim() - 1], [0]))
         # exact: (polar, azimuthal, x, y[, z], energy)
-        ref = exact.get_angular_flux(gid)
+        ref = exact.get_dense_angular_flux(gid)
         names = ["polar", "azimuthal", "x", "y", "z"][: ref.dim() - 1] + ["energy"]
         if num_dim == 2:
             names = ["polar", "azimuthal", "x", "y", "energy"]
@@ -187,7 +187,10 @@ def test_store_angular_flux_and_release():
     exact = _solve(2, True, TransportSolve.EXACT, store_angular_flux=True)
     cross = _solve(2, True, TransportSolve.CROSS, store_angular_flux=True)
     for gid in exact.local_gids:
-        assert _rel(cross.get_angular_flux(gid), exact.get_angular_flux(gid)) < 1e-4
+        assert (
+            _rel(cross.get_dense_angular_flux(gid), exact.get_dense_angular_flux(gid))
+            < 1e-4
+        )
     # keep_angular_flux is off: the TT is released after the solve
     with pytest.raises(RuntimeError):
         cross.get_patch_angular_flux_tt(cross.local_gids[0])
@@ -203,11 +206,19 @@ def test_angular_flux_from_kept_tt_and_histories():
         2, True, TransportSolve.CROSS, cross=CrossConfig(keep_angular_flux=True)
     )
     for gid in exact.local_gids:
-        assert _rel(cross.get_angular_flux(gid), exact.get_angular_flux(gid)) < 1e-4
+        assert (
+            _rel(cross.get_dense_angular_flux(gid), exact.get_dense_angular_flux(gid))
+            < 1e-4
+        )
     solution = cross.angular_solution()
     for gid in cross.local_gids:
-        field = solution.get_local_field(gid).as_tt().to_dense()
-        assert _rel(field.reshape(-1), cross.get_angular_flux(gid).reshape(-1)) < 1e-12
+        # The solution holds the cross's TT (global, its own layout): compare
+        # in ttnte's fixed order
+        field = solution.get_canonical_field(gid).to_dense()
+        assert (
+            _rel(field.reshape(-1), cross.get_dense_angular_flux(gid).reshape(-1))
+            < 1e-12
+        )
     records = cross.sampling_records
     history = [r.history for r in records]
     assert all(len(run) >= 1 for run in history)

@@ -59,7 +59,9 @@ void register_SweepConfig(py::module_& m)
     // Keyword arguments only, each an attribute below; defaults from C++
     .def(ttnte::bindings::kwargs_init<SweepConfig>())
     .def_readwrite("local_solver", &SweepConfig::local_solver)
-    .def_readwrite("store_angular_flux", &SweepConfig::store_angular_flux)
+    .def_readwrite("store_angular_flux", &SweepConfig::store_angular_flux,
+      "Keep the angular flux in the solver's own form: the full sweep's "
+      "dense psi, or the samplers' low-rank flux (no dense psi formed).")
     .def_readwrite("cache_factorizations", &SweepConfig::cache_factorizations)
     .def_readwrite("task_granularity", &SweepConfig::task_granularity)
     .def_readwrite("num_threads", &SweepConfig::num_threads)
@@ -107,8 +109,7 @@ void register_SweepConfig(py::module_& m)
     .def_readwrite("certify", &SweepConfig::certify,
       "CROSS, GALERKIN: certify the converged solve with one exact transport "
       "solve of every group set (see SweepDriver.certification_error). The "
-      "angular flux follows it only with store_angular_flux; a kept low-rank "
-      "flux (keep_angular_flux) is the one from before it.")
+      "kept low-rank angular flux is the one from before it.")
     .def_readwrite("local_tol", &SweepConfig::local_tol)
     .def_readwrite("local_restart", &SweepConfig::local_restart)
     .def_readwrite("local_max_iter", &SweepConfig::local_max_iter)
