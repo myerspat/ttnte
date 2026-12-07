@@ -7,7 +7,7 @@ import numpy as np
 import pyvista as pv
 from igakit.cad import NURBS
 from matplotlib.collections import LineCollection, PolyCollection, QuadMesh
-from matplotlib.colors import ListedColormap
+from matplotlib.colors import ListedColormap, LogNorm
 from matplotlib.patches import Patch as MplPatch
 import matplotlib.pyplot as plt
 
@@ -212,6 +212,16 @@ def _plot_matplotlib(
     is_3d = self.ndim == 3 and style.normal is None
     points = grid.points
     field_grid = grid.point_data["field"] if use_field else None
+    # Under a log norm, values <= 0 (round-off, or the undershoot of a
+    # positive high-order field) would be masked and drawn blank; values
+    # below vmin show the lowest color anyway, so raise them to vmin
+    norm_style = getattr(style.mesh, "norm", None)
+    if (
+        field_grid is not None
+        and isinstance(norm_style, LogNorm)
+        and norm_style.vmin is not None
+    ):
+        field_grid = np.maximum(field_grid, norm_style.vmin)
     if style.normal is None or self.ndim <= 2:
         points = points.reshape(self.ndim * [resolution] + [3])
         if field_grid is not None:
@@ -283,9 +293,15 @@ def _plot_matplotlib(
             # reflects the field -- compute the colormap/norm once, drop the
             # kwargs plot_surface would otherwise use to auto-color by Z.
             cmap = plt.get_cmap(style.mesh.cmap or "viridis")
-            vmin = style.mesh.vmin if style.mesh.vmin is not None else field_grid.min()
-            vmax = style.mesh.vmax if style.mesh.vmax is not None else field_grid.max()
-            norm = plt.Normalize(vmin=vmin, vmax=vmax)
+            if style.mesh.norm is not None:
+                norm = style.mesh.norm
+            else:
+                vmin = style.mesh.vmin
+                vmax = style.mesh.vmax
+                norm = plt.Normalize(
+                    vmin=field_grid.min() if vmin is None else vmin,
+                    vmax=field_grid.max() if vmax is None else vmax,
+                )
             # `color`, if present, takes priority over `facecolors` in
             # matplotlib's plot_surface -- drop it (and the Z-based-coloring
             # kwargs) so the per-face field colors actually show.
@@ -357,7 +373,10 @@ def _plot_matplotlib(
                 # Per-triangle color = average of its 3 vertices' field
                 # values (point_data survives extract_surface()/triangulate()
                 # via standard VTK interpolation).
-                poly.set_array(surf.point_data["field"][faces].mean(axis=1))
+                values = surf.point_data["field"][faces].mean(axis=1)
+                if isinstance(norm_style, LogNorm) and norm_style.vmin is not None:
+                    values = np.maximum(values, norm_style.vmin)
+                poly.set_array(values)
                 field_mappable = poly
             ax.add_collection(poly)
             ax.autoscale(tight=True)

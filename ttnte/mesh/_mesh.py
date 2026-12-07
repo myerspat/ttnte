@@ -1,3 +1,4 @@
+import copy
 from typing import List, Optional, Tuple, Union, Literal
 from itertools import product
 
@@ -186,14 +187,24 @@ def plot(
     color_mapping = {}
     used_mapping = {}
 
+    original_norm = getattr(style.mesh, "norm", None)
+
     # When coloring by field, use ONE color scale across every patch (not
     # each patch auto-scaling to its own local min/max), so the same color
-    # means the same value everywhere in the composited plot.
-    color_scale_already_set = (
-        (style.mesh.vmin is not None or style.mesh.vmax is not None)
-        if has_vmin_vmax
-        else original_clim is not None
-    )
+    # means the same value everywhere in the composited plot. A norm on the
+    # style (e.g. LogNorm) carries the scale itself -- matplotlib refuses a
+    # norm together with vmin/vmax -- and only the limits it leaves open
+    # are taken from the field (positive values only for a log norm).
+    if original_norm is not None:
+        color_scale_already_set = (
+            original_norm.vmin is not None and original_norm.vmax is not None
+        )
+    elif has_vmin_vmax:
+        color_scale_already_set = (
+            style.mesh.vmin is not None or style.mesh.vmax is not None
+        )
+    else:
+        color_scale_already_set = original_clim is not None
     if solution is not None and not color_scale_already_set:
         field_values = [
             (
@@ -207,7 +218,17 @@ def plot(
         if field_values:
             flat = torch.cat([v.flatten().to(torch.float64) for v in field_values])
             vmin, vmax = flat.min().item(), flat.max().item()
-            if has_vmin_vmax:
+            if original_norm is not None:
+                # Fill the open limits on a copy (the caller's norm is kept)
+                norm = copy.deepcopy(original_norm)
+                if norm.vmin is None:
+                    positive = flat[flat > 0]
+                    log = isinstance(norm, mcolors.LogNorm) and positive.numel()
+                    norm.vmin = positive.min().item() if log else vmin
+                if norm.vmax is None:
+                    norm.vmax = vmax
+                style.mesh.norm = norm
+            elif has_vmin_vmax:
                 style.mesh.vmin = vmin
                 style.mesh.vmax = vmax
             else:
@@ -317,9 +338,11 @@ def plot(
         if backend == "pyvista":
             actors.append(result[1])
 
-    # Restore the caller's style object (color/facecolor/cmap/vmin/vmax/clim
-    # were mutated above)
+    # Restore the caller's style object (color/facecolor/cmap/vmin/vmax/clim/
+    # norm were mutated above)
     style.mesh.color = original_color
+    if original_norm is not None:
+        style.mesh.norm = original_norm
     style.mesh.cmap = original_cmap
     if has_vmin_vmax:
         style.mesh.vmin = original_vmin

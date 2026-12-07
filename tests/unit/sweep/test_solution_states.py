@@ -122,3 +122,17 @@ def test_two_group_sets(exact):
     assert sol.error_norm(ref).max() < 1e-4
     b, rb = sol.global_balance(), ref.global_balance()
     assert ((b.leakage - rb.leakage).abs() / rb.leakage.abs()).max() < 1e-4
+
+
+def test_angular_state_accessors(exact):
+    """num_angular_states / angular_groups: which groups each State covers (the post-
+    processing iterates over them)."""
+    sw, _ = exact
+    assert sw.num_angular_states == 1 and sw.angular_groups(0) == [0, 1]
+    with pytest.raises(RuntimeError, match="set 0"):
+        sw.angular_groups(1)
+    sw, _ = solve(TransportSolve.CROSS)
+    assert sw.num_angular_states == 1 and sw.angular_groups(0) == [0, 1]
+    sw, _ = solve(TransportSolve.CROSS, group_set_size=1)
+    assert sw.num_angular_states == 2
+    assert [sw.angular_groups(k) for k in range(2)] == [[0], [1]]
