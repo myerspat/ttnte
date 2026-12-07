@@ -983,6 +983,12 @@ Patch Patch::knot_insert(
 {
   // Validate current knots in basis
   is_finalized_or_error("knot_insertion");
+  const auto& source = get_fixed_source();
+  if (source.has_value() && source->projected_isotropic_source.has_value()) {
+    throw utils::runtime_error(*this, error_context("knot_insertion"),
+      "A projected fixed source is tied to this patch's basis and cannot be "
+      "carried over to the refined patch");
+  }
 
   // Validate new knots
   if (new_knots.size() != get_ndim()) {
@@ -1054,10 +1060,49 @@ Patch Patch::knot_insert(
     working_basis = new_basis; // carry forward for next rep
   }
 
-  // Finalize result
+  // Finalize result. It fills the same region, so it keeps the fill and the
+  // fixed source
   auto result = Patch(Pw, working_basis, is_rational_, label_.to_string());
+  result.set_fill_id(get_fill_id());
+  if (source.has_value()) {
+    result.set_source(*source);
+  }
   result.finalize();
   return result;
+}
+
+Patch Patch::refine(const std::vector<int64_t>& factors) const
+{
+  is_finalized_or_error("refine");
+
+  const int64_t ndim = get_ndim();
+  if (static_cast<int64_t>(factors.size()) != ndim) {
+    throw utils::runtime_error(*this, error_context("refine"),
+      "`factors` must have one entry per parametric dimension");
+  }
+
+  // Knots u_i + k (u_{i+1} - u_i) / f, k = 1, ..., f - 1, in every span
+  // (u_i, u_{i+1}) between distinct knots, as igakit computes them
+  c10::SmallVector<torch::Tensor, 3> new_knots;
+  for (int64_t d = 0; d < ndim; d++) {
+    const int64_t f = factors[d];
+    if (f < 1) {
+      throw utils::runtime_error(
+        *this, error_context("refine"), "Every factor must be at least one");
+    }
+    const auto options = basis_[d].get_knotvector().options();
+    auto unique =
+      std::get<0>(basis_[d].get_unique_knots_and_multiplicity()).to(options);
+    auto lo = unique.slice(0, 0, -1);
+    auto delta = (unique.slice(0, 1) - lo) / static_cast<double>(f);
+    auto steps = torch::arange(1, f, options);
+    new_knots.push_back(
+      (lo.unsqueeze(1) + delta.unsqueeze(1) * steps.unsqueeze(0)).reshape(-1));
+  }
+
+  // knot_insert() of a copy, since it is not const
+  Patch refined = *this;
+  return refined.knot_insert(new_knots, 1);
 }
 
 // In place version of knot insertion

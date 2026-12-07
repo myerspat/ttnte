@@ -758,3 +758,122 @@ def test_evaluate_field_reproduces_constant(device, dtype):
     result = patch.evaluate_field(field, u)
     expected = torch.full((6, 1), 3.5, device=device, dtype=dtype)
     torch.testing.assert_close(result, expected, atol=atol, rtol=rtol)
+
+
+# =============================================================================
+# Uniform refinement (Patch.refine) and what refinement carries over
+
+
+def _igakit_shapes():
+    """Igakit shapes of the Big Ten builder (ruled quarter annulus and quarter circle,
+    both NURBS, and an extruded annulus volume), a NURBS arc, and a patch with several
+    unequal knot spans."""
+    from igakit import cad
+
+    annulus = cad.ruled(
+        cad.circle(radius=1.0, angle=np.pi / 2), cad.circle(radius=3.0, angle=np.pi / 2)
+    )
+    disk = cad.ruled(
+        cad.line(p0=(0, 0, 0), p1=(0, 0, 0)), cad.circle(radius=2.0, angle=np.pi / 2)
+    )
+    return {
+        "arc": cad.circle(radius=2.0, angle=np.pi / 2),
+        "quarter_annulus": annulus,
+        "quarter_disk": disk,
+        "extruded_annulus": cad.extrude(annulus, -4.0, 2),
+        "multi_span": cad.refine(circle(2), factor=[3, 1], degree=[2, 3]).insert(
+            0, 0.1, 1
+        ),
+    }
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("shape", list(_igakit_shapes()))
+def test_patch_refine_matches_igakit(device, dtype, shape):
+    """Refine(factors) equals igakit's cad.refine(nrb, factor) at unchanged degree
+    (knots, control points, weights) and preserves the geometry."""
+    from igakit import cad
+
+    nrb = _igakit_shapes()[shape]
+    factors = [2, 3, 4][: nrb.dim]
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    refined = patch.refine(factors)
+    expected = Patch.from_igakit(
+        cad.refine(nrb, factor=factors), device=device, dtype=dtype
+    )
+
+    assert refined.is_rational() == expected.is_rational()
+    for d in range(nrb.dim):
+        assert refined.basis[d].degree == patch.basis[d].degree
+        torch.testing.assert_close(
+            refined.basis[d].knotvector, expected.basis[d].knotvector
+        )
+    torch.testing.assert_close(refined.ctrlptsw, expected.ctrlptsw)
+
+    # Geometry unchanged at random parametric points (to round-off)
+    atol = rtol = 1e-12 if dtype == torch.float64 else 1e-5
+    g = torch.Generator().manual_seed(0)
+    coords = [
+        torch.rand(5, generator=g).to(device=device, dtype=dtype) for _ in factors
+    ]
+    torch.testing.assert_close(
+        refined.evaluate(coords), patch.evaluate(coords), atol=atol, rtol=rtol
+    )
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_refine_unit_factors_and_checks(device, dtype):
+    """Unit factors change nothing; a wrong length or a factor below one throws."""
+    patch = Patch.from_igakit(
+        refine(circle(2), factor=[3, 1], degree=[2, 3]), device=device, dtype=dtype
+    )
+    same = patch.refine([1, 1])
+    for d in range(2):
+        torch.testing.assert_close(same.basis[d].knotvector, patch.basis[d].knotvector)
+    torch.testing.assert_close(same.ctrlptsw, patch.ctrlptsw)
+
+    with pytest.raises(RuntimeError, match="one entry per parametric dimension"):
+        patch.refine([2])
+    with pytest.raises(RuntimeError, match="at least one"):
+        patch.refine([2, 0])
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("method", ["knot_insert", "knot_insert_", "refine"])
+def test_patch_refinement_keeps_fill_and_source(device, dtype, method):
+    """Refined patches fill the same region: they keep the fill and a fixed
+    source; a projected source (tied to the basis) throws."""
+    from ttnte.physics import FixedSource
+
+    def make():
+        patch = Patch.from_igakit(
+            refine(circle(2), factor=[3, 1], degree=[2, 3]), device=device, dtype=dtype
+        )
+        patch.fill_id = 12345
+        return patch
+
+    def apply(patch):
+        if method == "refine":
+            return patch.refine([2, 2])
+        new_knots = [
+            torch.tensor([0.25], device=device, dtype=dtype),
+            torch.tensor([0.5], device=device, dtype=dtype),
+        ]
+        if method == "knot_insert":
+            return patch.knot_insert(new_knots)
+        patch.knot_insert_(new_knots)
+        return patch
+
+    strength = torch.tensor([1.0, 2.0], dtype=dtype)
+    patch = make()
+    patch.source = FixedSource(isotropic_strength=strength)
+    result = apply(patch)
+    assert result.fill_id == 12345
+    torch.testing.assert_close(result.source.isotropic_strength, strength)
+
+    patch = make()
+    patch.source = FixedSource(
+        projected_isotropic_source=torch.ones(*patch.ctrlpts_sizes, 2, dtype=dtype)
+    )
+    with pytest.raises(RuntimeError, match="projected fixed source"):
+        apply(patch)

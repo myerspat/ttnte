@@ -106,6 +106,11 @@ void register_Patch(py::module_& m)
             reps);
         },
         py::arg("new_knots"), py::arg("reps") = 1)
+      .def("refine", &Patch::refine, py::arg("factors"),
+        "Uniform h-refinement: split every knot span into factors[d] equal "
+        "parametric pieces along each direction d (igakit's "
+        "cad.refine(nrb, factor) at unchanged degree). Keeps the fill and "
+        "fixed source.")
       .def("split_elements", &Patch::split_elements,
         "Split into single-element (Bezier) patches, one per knot span, for "
         "fully discontinuous (FDG) meshes. Elements inherit the fill and "

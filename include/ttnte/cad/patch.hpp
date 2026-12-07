@@ -199,7 +199,8 @@ public:
   //   Amount of times to insert knots.
   //
   // Action:
-  //   Edits knotvector_ and ctrlptsw_.
+  //   Edits knotvector_ and ctrlptsw_. The result keeps the fill and fixed
+  //   source; a projected fixed source, tied to this basis, throws.
   Patch knot_insert(const c10::SmallVector<torch::Tensor, 3>& new_knots,
     const int64_t& reps = 1);
 
@@ -214,6 +215,18 @@ public:
   //   Edits knotvector_ and ctrlptsw_.
   void knot_insert_(const c10::SmallVector<torch::Tensor, 3>& new_knots,
     const int64_t& reps = 1);
+
+  /// @brief Uniform h-refinement: split every knot span into factors[d]
+  /// equal parametric pieces along each direction d by knot insertion, each
+  /// new knot inserted once (C^{p-1} across it). The geometry is unchanged
+  /// and the result keeps the fill and fixed source, as knot_insert(). For a
+  /// patch of unchanged degree this is igakit's cad.refine(nrb, factor).
+  /// @param factors One factor >= 1 per parametric dimension.
+  /// @return The refined patch.
+  /// @throws ttnte::utils::runtime_error If factors has the wrong length or
+  /// a factor is below one, or (as knot_insert()) a projected fixed source
+  /// is attached.
+  Patch refine(const std::vector<int64_t>& factors) const;
 
   /// @brief Split the patch into single-element (Bezier) patches, one per
   /// knot span, by raising every interior knot to multiplicity p + 1. The
