@@ -157,4 +157,200 @@ inline std::tuple<torch::Tensor, torch::Tensor> launch_knot_insert_cpu(
 
   return {Qw, Ubar};
 }
+
+/// @brief Degree elevation of a clamped B-spline/NURBS along one parametric
+/// direction by t (Piegl & Tiller, The NURBS Book, Algorithm A5.9): Bezier
+/// segments are extracted by knot insertion, elevated, and the inserted
+/// knots removed again, so every distinct knot's multiplicity grows by t.
+/// The control points are homogeneous (weighted) for NURBS; the algorithm is
+/// linear in them, so every other parametric index and component is
+/// elevated at once as one row of length M.
+/// @param Pw Control points (n0 + 1, ..., nd + 1, dim).
+/// @param U Clamped knot vector along `dir` (n + p + 2 knots).
+/// @param p Degree along `dir`.
+/// @param t Degree increase (> 0).
+/// @param dir Parametric direction.
+/// @return The elevated control points and knot vector.
+inline std::tuple<torch::Tensor, torch::Tensor> launch_degree_elevate_cpu(
+  const torch::Tensor& Pw, const torch::Tensor& U, int64_t p, int64_t t,
+  int64_t dir)
+{
+  TORCH_CHECK(U.device() == Pw.device(), "U and Pw must be on the same device");
+  TORCH_CHECK(U.scalar_type() == Pw.scalar_type(),
+    "U and Pw must be the same scalar type");
+  TORCH_CHECK(t > 0, "The degree increase must be positive");
+  TORCH_CHECK(dir < Pw.dim() - 1, "dir must index a parametric dimension");
+
+  // Rows along dir, everything else flattened into columns
+  auto P = Pw.movedim(dir, 0);
+  const auto moved_shape = P.sizes().vec();
+  const int64_t n = P.size(0) - 1;
+  P = P.reshape({n + 1, -1}).contiguous();
+  const int64_t M = P.size(1);
+  auto Uc = U.contiguous();
+  const int64_t m = n + p + 1;
+  TORCH_CHECK(Uc.numel() == m + 1, "Knot vector length must be n + p + 2");
+
+  // Output sizes: each of the s + 2 distinct knots gains t copies, and the
+  // control points t per Bezier segment boundary (s interior knots)
+  int64_t s = 0;
+  AT_DISPATCH_FLOATING_TYPES(Uc.scalar_type(), "degree_elevate_count", [&] {
+    const scalar_t* u = Uc.data_ptr<scalar_t>();
+    for (int64_t i = p + 1; i < m - p; i++)
+      if (u[i] != u[i - 1])
+        s++;
+  });
+  const int64_t ph = p + t;
+  const int64_t num_ctrl = n + 1 + t * (s + 1);
+  const int64_t num_knots = m + 1 + t * (s + 2);
+  auto Qw = torch::zeros({num_ctrl, M}, P.options());
+  auto Uh = torch::zeros({num_knots}, Uc.options());
+
+  // Binomial coefficients up to ph
+  std::vector<std::vector<double>> bin(ph + 1, std::vector<double>(ph + 1, 0));
+  for (int64_t i = 0; i <= ph; i++) {
+    bin[i][0] = 1.0;
+    for (int64_t j = 1; j <= i; j++)
+      bin[i][j] = bin[i - 1][j - 1] + (j < i ? bin[i - 1][j] : 0.0);
+  }
+
+  AT_DISPATCH_FLOATING_TYPES(P.scalar_type(), "degree_elevate_cpu", [&] {
+    const scalar_t* u = Uc.data_ptr<scalar_t>();
+    const scalar_t* pw = P.data_ptr<scalar_t>();
+    scalar_t* qw = Qw.data_ptr<scalar_t>();
+    scalar_t* uh = Uh.data_ptr<scalar_t>();
+
+    // Rows of length M: dst = a * x + b * y
+    auto row = [M](auto* base, int64_t i) { return base + i * M; };
+    auto combine = [M](scalar_t* dst, scalar_t a, const scalar_t* x, scalar_t b,
+                     const scalar_t* y) {
+      for (int64_t c = 0; c < M; c++)
+        dst[c] = a * x[c] + b * y[c];
+    };
+    auto copy = [M](scalar_t* dst, const scalar_t* src) {
+      std::copy(src, src + M, dst);
+    };
+
+    // Coefficients of the Bezier degree elevation
+    const int64_t ph2 = ph / 2;
+    std::vector<std::vector<scalar_t>> bezalfs(
+      ph + 1, std::vector<scalar_t>(p + 1, 0));
+    bezalfs[0][0] = bezalfs[ph][p] = 1;
+    for (int64_t i = 1; i <= ph2; i++) {
+      const double inv = 1.0 / bin[ph][i];
+      for (int64_t j = std::max<int64_t>(0, i - t); j <= std::min(p, i); j++)
+        bezalfs[i][j] = static_cast<scalar_t>(inv * bin[p][j] * bin[t][i - j]);
+    }
+    for (int64_t i = ph2 + 1; i <= ph - 1; i++)
+      for (int64_t j = std::max<int64_t>(0, i - t); j <= std::min(p, i); j++)
+        bezalfs[i][j] = bezalfs[ph - i][p - j];
+
+    std::vector<scalar_t> bpts((p + 1) * M), ebpts((ph + 1) * M),
+      next_bpts(std::max<int64_t>(p - 1, 1) * M), alfs(std::max<int64_t>(p, 1));
+
+    int64_t mh = ph, kind = ph + 1, r = -1, a = p, b = p + 1, cind = 1;
+    scalar_t ua = u[0];
+    copy(row(qw, 0), row(pw, 0));
+    for (int64_t i = 0; i <= ph; i++)
+      uh[i] = ua;
+    for (int64_t i = 0; i <= p; i++)
+      copy(row(bpts.data(), i), row(pw, i));
+
+    while (b < m) {
+      const int64_t i0 = b;
+      while (b < m && u[b] == u[b + 1])
+        b++;
+      const int64_t mul = b - i0 + 1;
+      mh += mul + t;
+      const scalar_t ub = u[b];
+      const int64_t oldr = r;
+      r = p - mul;
+      const int64_t lbz = oldr > 0 ? (oldr + 2) / 2 : 1;
+      const int64_t rbz = r > 0 ? ph - (r + 1) / 2 : ph;
+
+      // Insert ub r times: bpts becomes the Bezier segment [ua, ub]
+      if (r > 0) {
+        const scalar_t numer = ub - ua;
+        for (int64_t k = p; k > mul; k--)
+          alfs[k - mul - 1] = numer / (u[a + k] - ua);
+        for (int64_t j = 1; j <= r; j++) {
+          const int64_t save = r - j, sj = mul + j;
+          for (int64_t k = p; k >= sj; k--) {
+            const scalar_t al = alfs[k - sj];
+            combine(row(bpts.data(), k), al, row(bpts.data(), k), 1 - al,
+              row(bpts.data(), k - 1));
+          }
+          copy(row(next_bpts.data(), save), row(bpts.data(), p));
+        }
+      }
+
+      // Elevate the Bezier segment
+      for (int64_t i = lbz; i <= ph; i++) {
+        scalar_t* e = row(ebpts.data(), i);
+        std::fill(e, e + M, scalar_t(0));
+        for (int64_t j = std::max<int64_t>(0, i - t); j <= std::min(p, i);
+          j++) {
+          const scalar_t c = bezalfs[i][j];
+          const scalar_t* x = row(bpts.data(), j);
+          for (int64_t col = 0; col < M; col++)
+            e[col] += c * x[col];
+        }
+      }
+
+      // Remove the knot ua oldr times
+      if (oldr > 1) {
+        int64_t first = kind - 2, last = kind;
+        const scalar_t den = ub - ua;
+        const scalar_t bet = (ub - uh[kind - 1]) / den;
+        for (int64_t tr = 1; tr < oldr; tr++) {
+          int64_t i = first, j = last, kj = j - kind + 1;
+          while (j - i > tr) {
+            if (i < cind) {
+              const scalar_t alf = (ub - uh[i]) / (ua - uh[i]);
+              combine(row(qw, i), alf, row(qw, i), 1 - alf, row(qw, i - 1));
+            }
+            if (j >= lbz) {
+              const scalar_t g =
+                j - tr <= kind - ph + oldr ? (ub - uh[j - tr]) / den : bet;
+              combine(row(ebpts.data(), kj), g, row(ebpts.data(), kj), 1 - g,
+                row(ebpts.data(), kj + 1));
+            }
+            i++;
+            j--;
+            kj--;
+          }
+          first--;
+          last++;
+        }
+      }
+
+      // Load the knot ua and the elevated segment
+      if (a != p)
+        for (int64_t i = 0; i < ph - oldr; i++)
+          uh[kind++] = ua;
+      for (int64_t j = lbz; j <= rbz; j++)
+        copy(row(qw, cind++), row(ebpts.data(), j));
+
+      if (b < m) {
+        // Next segment: the saved points, then the original ones
+        for (int64_t j = 0; j < r; j++)
+          copy(row(bpts.data(), j), row(next_bpts.data(), j));
+        for (int64_t j = std::max<int64_t>(r, 0); j <= p; j++)
+          copy(row(bpts.data(), j), row(pw, b - p + j));
+        a = b;
+        b++;
+        ua = ub;
+      } else {
+        for (int64_t i = 0; i <= ph; i++)
+          uh[kind + i] = ub;
+      }
+    }
+    TORCH_CHECK(mh - ph == num_ctrl && kind + ph + 1 == num_knots,
+      "degree elevation produced unexpected sizes");
+  });
+
+  auto out_shape = moved_shape;
+  out_shape[0] = num_ctrl;
+  return {Qw.reshape(out_shape).movedim(0, dir).contiguous(), Uh};
+}
 } // namespace ttnte::cad::patch

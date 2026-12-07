@@ -111,6 +111,11 @@ void register_Patch(py::module_& m)
         "parametric pieces along each direction d (igakit's "
         "cad.refine(nrb, factor) at unchanged degree). Keeps the fill and "
         "fixed source.")
+      .def("elevate_degree", &Patch::elevate_degree, py::arg("degrees"),
+        "Degree elevation to the given degree per parametric direction "
+        "(NURBS Book A5.9); the continuity across existing knots is kept. "
+        "elevate_degree(degree).refine(factor) is igakit's "
+        "cad.refine(nrb, factor, degree). Keeps the fill and fixed source.")
       .def("split_elements", &Patch::split_elements,
         "Split into single-element (Bezier) patches, one per knot span, for "
         "fully discontinuous (FDG) meshes. Elements inherit the fill and "

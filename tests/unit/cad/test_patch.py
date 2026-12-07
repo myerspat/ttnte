@@ -877,3 +877,98 @@ def test_patch_refinement_keeps_fill_and_source(device, dtype, method):
     )
     with pytest.raises(RuntimeError, match="projected fixed source"):
         apply(patch)
+
+
+# =============================================================================
+# Degree elevation (Patch.elevate_degree)
+
+
+def _elevation_shapes():
+    """The refinement shapes, plus a full circle (double interior knots) and a.
+
+    cubic patch with single interior knots (A5.9's knot removal runs only
+    when p - multiplicity > 1).
+    """
+    from igakit import cad
+
+    shapes = _igakit_shapes()
+    shapes["full_circle"] = cad.circle(radius=1.5)
+    shapes["cubic_multi_span"] = cad.refine(circle(2), factor=[3, 3], degree=[3, 3])
+    return shapes
+
+
+def _assert_same_patch(a, b, ndim):
+    assert a.is_rational() == b.is_rational()
+    for d in range(ndim):
+        assert a.basis[d].degree == b.basis[d].degree
+        torch.testing.assert_close(a.basis[d].knotvector, b.basis[d].knotvector)
+    torch.testing.assert_close(a.ctrlptsw, b.ctrlptsw)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("shape", list(_elevation_shapes()))
+def test_patch_elevate_degree_matches_igakit(device, dtype, shape):
+    """elevate_degree equals igakit's elevate, preserves the geometry, and
+    elevate_degree(p).refine(f) equals cad.refine(nrb, factor=f, degree=p)."""
+    from igakit import cad
+
+    nrb = _elevation_shapes()[shape]
+    degrees = [p + t for p, t in zip(nrb.degree, [1, 2, 1])]
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    elevated = patch.elevate_degree(degrees)
+
+    ref = nrb.clone()
+    for axis, (p, q) in enumerate(zip(nrb.degree, degrees)):
+        ref.elevate(axis, q - p)
+    _assert_same_patch(
+        elevated, Patch.from_igakit(ref, device=device, dtype=dtype), nrb.dim
+    )
+
+    # Geometry unchanged at random parametric points (to round-off)
+    atol = rtol = 1e-12 if dtype == torch.float64 else 1e-5
+    g = torch.Generator().manual_seed(1)
+    coords = [
+        torch.rand(5, generator=g).to(device=device, dtype=dtype) for _ in degrees
+    ]
+    torch.testing.assert_close(
+        elevated.evaluate(coords), patch.evaluate(coords), atol=atol, rtol=rtol
+    )
+
+    # igakit's cad.refine elevates first, then inserts the knots
+    factors = [2, 3, 2][: nrb.dim]
+    _assert_same_patch(
+        elevated.refine(factors),
+        Patch.from_igakit(
+            cad.refine(nrb, factor=factors, degree=degrees), device=device, dtype=dtype
+        ),
+        nrb.dim,
+    )
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_elevate_degree_checks_and_carry_over(device, dtype):
+    """Unchanged degrees change nothing; bad degrees throw; the fill and a fixed source
+    are kept, a projected source throws."""
+    from ttnte.physics import FixedSource
+
+    patch = Patch.from_igakit(
+        refine(circle(2), factor=[3, 1], degree=[2, 3]), device=device, dtype=dtype
+    )
+    _assert_same_patch(patch.elevate_degree([2, 3]), patch, 2)
+    with pytest.raises(RuntimeError, match="one entry per parametric dimension"):
+        patch.elevate_degree([3])
+    with pytest.raises(RuntimeError, match="below the current degree"):
+        patch.elevate_degree([1, 3])
+
+    patch.fill_id = 12345
+    strength = torch.tensor([1.0, 2.0], dtype=dtype)
+    patch.source = FixedSource(isotropic_strength=strength)
+    elevated = patch.elevate_degree([3, 4])
+    assert elevated.fill_id == 12345
+    torch.testing.assert_close(elevated.source.isotropic_strength, strength)
+
+    patch.source = FixedSource(
+        projected_isotropic_source=torch.ones(*patch.ctrlpts_sizes, 2, dtype=dtype)
+    )
+    with pytest.raises(RuntimeError, match="projected fixed source"):
+        patch.elevate_degree([3, 3])

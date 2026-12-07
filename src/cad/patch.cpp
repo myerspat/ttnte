@@ -1105,6 +1105,63 @@ Patch Patch::refine(const std::vector<int64_t>& factors) const
   return refined.knot_insert(new_knots, 1);
 }
 
+Patch Patch::elevate_degree(const std::vector<int64_t>& degrees) const
+{
+  is_finalized_or_error("elevate_degree");
+
+  const int64_t ndim = get_ndim();
+  if (static_cast<int64_t>(degrees.size()) != ndim) {
+    throw utils::runtime_error(*this, error_context("elevate_degree"),
+      "`degrees` must have one entry per parametric dimension");
+  }
+  const auto& source = get_fixed_source();
+  if (source.has_value() && source->projected_isotropic_source.has_value()) {
+    throw utils::runtime_error(*this, error_context("elevate_degree"),
+      "A projected fixed source is tied to this patch's basis and cannot be "
+      "carried over to the elevated patch");
+  }
+  if (ctrlptsw_.device().is_cuda()) {
+    throw utils::runtime_error(
+      *this, error_context("elevate_degree"), "CUDA not implemented yet");
+  }
+
+  torch::Tensor Pw = ctrlptsw_;
+  Basis new_basis;
+  for (int64_t d = 0; d < ndim; d++) {
+    const auto& B = basis_[d];
+    const int64_t p = B.get_degree();
+    const int64_t t = degrees[d] - p;
+    if (t < 0) {
+      throw utils::runtime_error(*this, error_context("elevate_degree"),
+        "A target degree is below the current degree");
+    }
+    if (t == 0) {
+      // A fresh basis: the patch finalizes it, and this one already is
+      new_basis.push_back(BSplineBasis(B.get_knotvector(), p));
+      continue;
+    }
+    // Algorithm A5.9 assumes clamped ends
+    const auto mult = std::get<1>(B.get_unique_knots_and_multiplicity());
+    if (mult[0].item<int64_t>() != p + 1 || mult[-1].item<int64_t>() != p + 1) {
+      throw utils::runtime_error(*this, error_context("elevate_degree"),
+        "Degree elevation requires clamped knot vectors");
+    }
+    auto [Qw, Uh] =
+      patch::launch_degree_elevate_cpu(Pw, B.get_knotvector(), p, t, d);
+    Pw = Qw;
+    new_basis.push_back(BSplineBasis(Uh, p + t));
+  }
+
+  // Same region: keep the fill and the fixed source, as knot_insert()
+  auto result = Patch(Pw, new_basis, is_rational_, label_.to_string());
+  result.set_fill_id(get_fill_id());
+  if (source.has_value()) {
+    result.set_source(*source);
+  }
+  result.finalize();
+  return result;
+}
+
 // In place version of knot insertion
 void Patch::knot_insert_(
   const c10::SmallVector<torch::Tensor, 3>& new_knots, const int64_t& reps)

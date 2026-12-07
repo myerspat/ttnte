@@ -228,6 +228,20 @@ public:
   /// is attached.
   Patch refine(const std::vector<int64_t>& factors) const;
 
+  /// @brief Degree elevation (p-refinement) to the given degrees, by The
+  /// NURBS Book's Algorithm A5.9 on the homogeneous control points: every
+  /// distinct knot's multiplicity grows with the degree, so the continuity
+  /// across it is unchanged. The geometry is unchanged and the result keeps
+  /// the fill and fixed source, as knot_insert(). Elevating first and then
+  /// refine() is igakit's cad.refine(nrb, factor, degree). CPU only.
+  /// @param degrees One target degree per parametric dimension, at least
+  /// the current degree.
+  /// @return The elevated patch.
+  /// @throws ttnte::utils::runtime_error If degrees has the wrong length, a
+  /// target is below the current degree, a knot vector to elevate is not
+  /// clamped, the patch is on CUDA, or a projected fixed source is attached.
+  Patch elevate_degree(const std::vector<int64_t>& degrees) const;
+
   /// @brief Split the patch into single-element (Bezier) patches, one per
   /// knot span, by raising every interior knot to multiplicity p + 1. The
   /// geometry is unchanged; each element patch carries a [0, 1] Bernstein
