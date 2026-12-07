@@ -232,3 +232,113 @@ def test_mesh(device, dtype):
         conn_graph.mpi_ranks,
         torch.tensor([0, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device="cpu"),
     )
+
+
+# =============================================================================
+# Mesh-level refinement (IGAMesh.refine, IGAMesh.refine_to_size)
+
+
+def _two_rings(device, dtype):
+    """Unrefined quarter annuli r in [1, 2] and [2, 3] (angle, radius)."""
+    from ttnte.physics import FixedSource
+
+    surfaces = [
+        cad.ruled(
+            cad.circle(radius=r0, angle=np.pi / 2),
+            cad.circle(radius=r1, angle=np.pi / 2),
+        )
+        for r0, r1 in [(1.0, 2.0), (2.0, 3.0)]
+    ]
+    patches = []
+    for k, nrb in enumerate(surfaces):
+        patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+        patch.fill_id = 100 + k
+        patches.append(patch)
+    strength = torch.tensor([1.0], dtype=dtype)
+    patches[0].source = FixedSource(isotropic_strength=strength)
+    # Boundary conditions set before refinement: reflective with an albedo on
+    # the inner ring's first angular face, an incident flux on the outer ring's
+    # outer face
+    patches[0].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+    patches[0].set_boundary_albedo(0, False, 0.5)
+    patches[1].set_boundary_source(1, True, FixedSource(isotropic_strength=strength))
+    return surfaces, patches, strength
+
+
+def _assert_same_geometry(a, b):
+    assert a.ndim == b.ndim
+    for d in range(a.ndim):
+        assert a.basis[d].degree == b.basis[d].degree
+        torch.testing.assert_close(a.basis[d].knotvector, b.basis[d].knotvector)
+    torch.testing.assert_close(a.ctrlptsw, b.ctrlptsw)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("method", ["refine", "refine_to_size"])
+def test_mesh_refine_blocks(device, dtype, method):
+    """Every block becomes its own Patch refinement, in order, keeping fill, source and
+    boundary conditions; the faces connect as non-conforming when the neighbors' spans
+    differ."""
+    surfaces, patches, strength = _two_rings(device, dtype)
+    mesh = IGAMesh(mpi_context)
+    for patch in patches:
+        mesh.add_block(patch)
+    if method == "refine":
+        mesh.refine([3, 2], [2, 2])
+        expected = [p.elevate_degree([2, 2]).refine([3, 2]) for p in patches]
+    else:
+        mesh.refine_to_size(0.9, [2, 2])  # angular 4 (inner) and 6 (outer)
+        expected = [p.refine_to_size(0.9, [2, 2]) for p in patches]
+
+    blocks = mesh.blocks
+    assert len(blocks) == 2
+    for block, patch, ref in zip(blocks, patches, expected):
+        _assert_same_geometry(block, ref)
+        assert block.fill_id == patch.fill_id
+        assert block.label == patch.label
+    torch.testing.assert_close(blocks[0].source.isotropic_strength, strength)
+    assert blocks[0].get_boundary_info(0, False).type == BoundaryType.REFLECTIVE
+    assert blocks[0].get_boundary_albedo(0, False) == 0.5
+    info = blocks[1].get_boundary_info(1, True)
+    assert info.type == BoundaryType.INCIDENT
+
+    # connect()'s default tolerance (1e-8) is below float32 round-off, which
+    # non-conforming faces (matched by sampling, not control points) need
+    mesh.connect(tol=1e-5 if dtype == torch.float32 else 1e-8)
+    conns = [
+        c
+        for b in mesh.blocks
+        for d in range(2)
+        for up in (False, True)
+        for c in b.get_boundary_info(d, up).connections
+    ]
+    assert len(conns) == 2
+    assert all(c.conforming == (method == "refine") for c in conns)
+
+    # Refinement is only allowed before connect()
+    with pytest.raises(RuntimeError, match="already been connected"):
+        mesh.refine([2, 2])
+    with pytest.raises(RuntimeError, match="already been connected"):
+        mesh.refine_to_size(0.5)
+    mesh.finalize()
+    with pytest.raises(RuntimeError, match="already been"):
+        mesh.refine_to_size(0.5)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_mesh_refine_checks(device, dtype):
+    """Wrong-length degrees and a projected incident source throw."""
+    from ttnte.physics import FixedSource
+
+    _, patches, _ = _two_rings(device, dtype)
+    mesh = IGAMesh(mpi_context)
+    for patch in patches:
+        mesh.add_block(patch)
+    with pytest.raises(RuntimeError, match="one entry per parametric dimension"):
+        mesh.refine([2, 2], [2])
+
+    patches[0].set_boundary_source(
+        0, True, FixedSource(projected_isotropic_source=torch.ones(3, 1, dtype=dtype))
+    )
+    with pytest.raises(RuntimeError, match="projected incident source"):
+        mesh.refine_to_size(0.5)

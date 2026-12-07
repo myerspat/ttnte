@@ -37,6 +37,18 @@ void register_Mesh(py::module_& m, const std::string& typestr)
     .def("finalize", &Mesh::finalize)
     .def("reserve", &Mesh::reserve, py::arg("size"))
     .def("add_block", &Mesh::add_block, py::arg("new_block"))
+    .def("refine", &Mesh::refine, py::arg("factors"),
+      py::arg("degrees") = std::vector<int64_t> {},
+      "Before connect(): elevate every block to at least `degrees` (if "
+      "given) and split each knot span into factors[d] equal parametric "
+      "pieces (igakit's cad.refine(nrb, factor, degree)). Blocks keep their "
+      "order, fill, sources and boundary conditions.")
+    .def("refine_to_size", &Mesh::refine_to_size, py::arg("h"),
+      py::arg("degrees") = std::vector<int64_t> {},
+      "Before connect(): refine every block to elements of about size `h` "
+      "(each knot span split into ceil(L / h) pieces, L its longest edge), "
+      "after elevating to at least `degrees`. Neighbors may become "
+      "non-conforming, which connect() handles.")
     .def("connect", &Mesh::connect, py::arg("tol") = 1e-8)
     .def_static("get_boundary_mapping", &Mesh::get_boundary_mapping,
       py::arg("face_a"), py::arg("face_b"), py::arg("dim_a"), py::arg("dim_b"),

@@ -92,6 +92,35 @@ private:
     }
   }
 
+  /// @brief Replace every block by make(block), before connect(). The faces
+  /// have no connections yet, so their boundary conditions (type, albedo,
+  /// incident source) carry over unchanged, except a projected incident
+  /// source, which is tied to the face's basis.
+  template<typename MakeBlock>
+  void replace_blocks(const std::string& func_name, MakeBlock&& make)
+  {
+    std::lock_guard<std::mutex> lock(mesh_mutex);
+    is_not_connected_or_error(func_name);
+    is_not_finalized_or_error(func_name);
+
+    for (auto& bptr : blocks_) {
+      if (!bptr->is_finalized())
+        bptr->finalize();
+      for (const auto& boundary : bptr->get_boundary_info()) {
+        const auto& source = boundary.get_source();
+        if (source.has_value() &&
+            source->projected_isotropic_source.has_value()) {
+          throw utils::runtime_error(*this, error_context(func_name),
+            "A projected incident source is tied to its face's basis and "
+            "cannot be carried over to a refined block");
+        }
+      }
+      auto refined = std::make_shared<BlockType>(make(*bptr));
+      refined->get_boundary_info() = bptr->get_boundary_info();
+      bptr = std::move(refined);
+    }
+  }
+
   void check_added_blocks(const std::string& method_name) const
   {
     if (blocks_.empty()) {
@@ -221,6 +250,46 @@ public:
 
     // Set the number of blocks
     global_num_blocks_ = blocks_.size();
+  }
+
+  /// @brief Uniform refinement of every block, before connect(): each is
+  /// elevated to at least `degrees` (if given), then every knot span is split
+  /// into factors[d] equal parametric pieces (BlockType::elevate_degree(),
+  /// BlockType::refine(): igakit's cad.refine(nrb, factor, degree)).
+  /// Blocks keep their order, fill, fixed source and boundary conditions.
+  /// @param factors One factor >= 1 per parametric dimension.
+  /// @param degrees Least degree per parametric dimension, or empty.
+  void refine(const std::vector<int64_t>& factors,
+    const std::vector<int64_t>& degrees = {})
+  {
+    replace_blocks("refine", [&](const BlockType& block) {
+      if (degrees.empty())
+        return block.refine(factors);
+      if (degrees.size() != block.get_ndim()) {
+        throw utils::runtime_error(*this, error_context("refine"),
+          "`degrees` must be empty or have one entry per parametric "
+          "dimension");
+      }
+      std::vector<int64_t> targets(degrees.size());
+      for (size_t d = 0; d < degrees.size(); d++)
+        targets[d] = std::max(degrees[d], block.get_degree(d));
+      return block.elevate_degree(targets).refine(factors);
+    });
+  }
+
+  /// @brief Refinement of every block to a target element size, before
+  /// connect() (BlockType::refine_to_size()): every knot span is split into
+  /// ceil(L / h) equal parametric pieces, L its longest boundary edge, after
+  /// elevating to at least `degrees`. Neighbors generally end up with
+  /// different knots along shared faces (non-conforming interfaces, which
+  /// connect() detects). Blocks keep their order, fill, fixed source and
+  /// boundary conditions.
+  /// @param h Target element size (physical units, > 0).
+  /// @param degrees Least degree per parametric dimension, or empty.
+  void refine_to_size(double h, const std::vector<int64_t>& degrees = {})
+  {
+    replace_blocks("refine_to_size",
+      [&](const BlockType& block) { return block.refine_to_size(h, degrees); });
   }
 
   /// @brief Connect the mesh blocks to each other. We build an undirected graph

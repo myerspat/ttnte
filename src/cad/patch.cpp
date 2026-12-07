@@ -1063,7 +1063,10 @@ Patch Patch::knot_insert(
 
   // Finalize result. It fills the same region, so it keeps the fill and the
   // fixed source
-  auto result = Patch(Pw, working_basis, is_rational_, label_.to_string());
+  auto result = Patch(Pw, working_basis, is_rational_, std::nullopt);
+  // The same label (not rebuilt from its string, which turns an internal
+  // label into a user one with another id)
+  result.set_label(label_);
   result.set_fill_id(get_fill_id());
   if (source.has_value()) {
     result.set_source(*source);
@@ -1260,7 +1263,10 @@ Patch Patch::elevate_degree(const std::vector<int64_t>& degrees) const
   }
 
   // Same region: keep the fill and the fixed source, as knot_insert()
-  auto result = Patch(Pw, new_basis, is_rational_, label_.to_string());
+  auto result = Patch(Pw, new_basis, is_rational_, std::nullopt);
+  // The same label (not rebuilt from its string, which turns an internal
+  // label into a user one with another id)
+  result.set_label(label_);
   result.set_fill_id(get_fill_id());
   if (source.has_value()) {
     result.set_source(*source);

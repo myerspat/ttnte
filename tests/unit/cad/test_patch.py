@@ -869,6 +869,7 @@ def test_patch_refinement_keeps_fill_and_source(device, dtype, method):
     patch.source = FixedSource(isotropic_strength=strength)
     result = apply(patch)
     assert result.fill_id == 12345
+    assert result.label == patch.label
     torch.testing.assert_close(result.source.isotropic_strength, strength)
 
     patch = make()

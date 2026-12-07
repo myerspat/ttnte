@@ -250,3 +250,41 @@ def test_band_ordering_narrows_band_and_matches_dense():
         a = sw.get_dense_angular_flux(block.gid)
         b = dense.get_dense_angular_flux(block.gid)
         assert ((a - b).norm() / b.norm()).item() < 1e-11
+
+
+def test_refine_to_size_particle_balance():
+    """Coarse rings refined in C++ to elements of about 0.9 (4 angular spans inside, 6
+    outside, as the Big Ten builder would): non-conforming, and the sweep conserves
+    particles to round-off."""
+    fills, xs = absorber()
+    surfaces = [
+        cad.ruled(
+            cad.circle(radius=r0, angle=math.pi / 2),
+            cad.circle(radius=r1, angle=math.pi / 2),
+        )
+        for r0, r1 in [(1.0, 2.0), (2.0, 3.0)]
+    ]
+    mesh = IGAMesh(mpi_context)
+    for k, nrb in enumerate(surfaces):
+        patch = Patch.from_igakit(
+            nrb, device=CPU, dtype=torch.float64, fill=fills[k % 2].label
+        )
+        if k == 0:
+            patch.source = FixedSource(
+                isotropic_strength=torch.linspace(1.0, 0.5, G, dtype=torch.float64)
+            )
+        mesh.add_block(patch)
+    mesh.refine_to_size(0.9, [2, 2])
+    mesh.connect()
+    mesh.finalize()
+    assert [b.basis[0].knotvector.numel() - 6 for b in mesh.blocks] == [3, 5]
+    conns = [
+        c
+        for b in mesh.blocks
+        for d in range(2)
+        for up in (False, True)
+        for c in b.get_boundary_info(d, up).connections
+    ]
+    assert len(conns) == 2 and not any(c.conforming for c in conns)
+    sw = solve(mesh, xs, 2)
+    assert balance_residual(sw, mesh, fills) < 1e-11
