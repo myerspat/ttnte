@@ -22,6 +22,16 @@ namespace ttnte::cad {
 /// the target point is genuinely on the patch.
 inline constexpr int64_t DEFAULT_INVERSE_MAP_SEED_RESOLUTION = 60;
 
+/// Gauss-Legendre points per sub-interval and sub-intervals per knot span
+/// of Patch::span_lengths() (an edge's speed is not polynomial for NURBS;
+/// this resolves a quarter-circle arc to round-off).
+inline constexpr int64_t SPAN_LENGTH_POINTS = 16;
+inline constexpr int64_t SPAN_LENGTH_SUBINTERVALS = 8;
+/// Patch::refine_to_size() splits a span of length L into
+/// ceil(L / h - SIZE_ROUNDING) pieces, so an extent that is a multiple of h
+/// does not gain a piece to round-off (as the Big Ten builder's spans()).
+inline constexpr double SIZE_ROUNDING = 1e-9;
+
 /// @brief Result of Patch::inverse_map(): per-point parametric coordinates
 /// found via Newton-Raphson, along with convergence diagnostics.
 struct InverseMapResult {
@@ -76,6 +86,12 @@ private:
   {
     return std::string("ttnte::cad::Patch::") + func_name;
   }
+
+  /// @brief refine() with one factor per knot span: factors[d][i] equal
+  /// parametric pieces of the i-th span between distinct knots along d.
+  /// @param func_name The public method, for error messages.
+  Patch refine_spans(const std::vector<std::vector<int64_t>>& factors,
+    const std::string& func_name) const;
 
 public:
   // =================================================================
@@ -241,6 +257,30 @@ public:
   /// target is below the current degree, a knot vector to elevate is not
   /// clamped, the patch is on CUDA, or a projected fixed source is attached.
   Patch elevate_degree(const std::vector<int64_t>& degrees) const;
+
+  /// @brief Physical length of every knot span along each parametric
+  /// direction: the longest of the patch's boundary edges along that
+  /// direction (2^(ndim - 1) of them) over the span, by Gauss-Legendre
+  /// quadrature of |dX/du|. For a quarter annulus the angular length is the
+  /// outer arc's.
+  /// @return One tensor per direction of its spans' lengths, in the
+  /// patch's dtype and device.
+  c10::SmallVector<torch::Tensor, 3> span_lengths() const;
+
+  /// @brief Refinement to a target element size: every knot span is split
+  /// into ceil(L / h) equal parametric pieces (at least one), L its length
+  /// from span_lengths(), so no boundary edge has elements longer than h on
+  /// average. With `degrees`, the patch is first elevated to them, which
+  /// together is the Big Ten builder's cad.refine(v, factor, degree) with
+  /// factor ceil(extent / h).
+  /// @param h Target element size (physical units, > 0).
+  /// @param degrees Least degree per parametric dimension (a higher current
+  /// degree is kept, as igakit does), or empty to keep the degree.
+  /// @return The refined patch, keeping the fill and fixed source.
+  /// @throws ttnte::utils::runtime_error If h is not positive, or as
+  /// elevate_degree() and refine().
+  Patch refine_to_size(
+    double h, const std::vector<int64_t>& degrees = {}) const;
 
   /// @brief Split the patch into single-element (Bezier) patches, one per
   /// knot span, by raising every interior knot to multiplicity p + 1. The

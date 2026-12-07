@@ -2,6 +2,7 @@
 #include "ttnte/cad/bspline_basis.hpp"
 #include "ttnte/cad/patch_kernels.hpp"
 #include "ttnte/linalg/binomial.hpp"
+#include "ttnte/math/quadrature_set.hpp"
 #include "ttnte/utils/exception.hpp"
 #include "ttnte/utils/io_formatting.hpp"
 #include <sstream>
@@ -1080,29 +1081,135 @@ Patch Patch::refine(const std::vector<int64_t>& factors) const
     throw utils::runtime_error(*this, error_context("refine"),
       "`factors` must have one entry per parametric dimension");
   }
+  std::vector<std::vector<int64_t>> per_span(ndim);
+  for (int64_t d = 0; d < ndim; d++) {
+    const auto num_spans =
+      std::get<0>(basis_[d].get_unique_knots_and_multiplicity()).numel() - 1;
+    per_span[d].assign(num_spans, factors[d]);
+  }
+  return refine_spans(per_span, "refine");
+}
 
-  // Knots u_i + k (u_{i+1} - u_i) / f, k = 1, ..., f - 1, in every span
+Patch Patch::refine_spans(const std::vector<std::vector<int64_t>>& factors,
+  const std::string& func_name) const
+{
+  // Knots u_i + k (u_{i+1} - u_i) / f_i, k = 1, ..., f_i - 1, in every span
   // (u_i, u_{i+1}) between distinct knots, as igakit computes them
+  const int64_t ndim = get_ndim();
   c10::SmallVector<torch::Tensor, 3> new_knots;
   for (int64_t d = 0; d < ndim; d++) {
-    const int64_t f = factors[d];
-    if (f < 1) {
+    const auto unique =
+      std::get<0>(basis_[d].get_unique_knots_and_multiplicity())
+        .to(torch::kCPU, torch::kFloat64);
+    const int64_t num_spans = unique.numel() - 1;
+    if (static_cast<int64_t>(factors[d].size()) != num_spans) {
       throw utils::runtime_error(
-        *this, error_context("refine"), "Every factor must be at least one");
+        *this, error_context(func_name), "Expected one factor per knot span");
     }
-    const auto options = basis_[d].get_knotvector().options();
-    auto unique =
-      std::get<0>(basis_[d].get_unique_knots_and_multiplicity()).to(options);
-    auto lo = unique.slice(0, 0, -1);
-    auto delta = (unique.slice(0, 1) - lo) / static_cast<double>(f);
-    auto steps = torch::arange(1, f, options);
-    new_knots.push_back(
-      (lo.unsqueeze(1) + delta.unsqueeze(1) * steps.unsqueeze(0)).reshape(-1));
+    const double* u = unique.data_ptr<double>();
+    std::vector<double> knots;
+    for (int64_t i = 0; i < num_spans; i++) {
+      const int64_t f = factors[d][i];
+      if (f < 1) {
+        throw utils::runtime_error(
+          *this, error_context(func_name), "Every factor must be at least one");
+      }
+      const double delta = (u[i + 1] - u[i]) / static_cast<double>(f);
+      for (int64_t k = 1; k < f; k++)
+        knots.push_back(u[i] + delta * static_cast<double>(k));
+    }
+    new_knots.push_back(torch::tensor(knots, torch::kFloat64)
+        .to(basis_[d].get_knotvector().options()));
   }
 
   // knot_insert() of a copy, since it is not const
   Patch refined = *this;
   return refined.knot_insert(new_knots, 1);
+}
+
+c10::SmallVector<torch::Tensor, 3> Patch::span_lengths() const
+{
+  is_finalized_or_error("span_lengths");
+
+  const int64_t ndim = get_ndim();
+  const auto options = ctrlptsw_.options();
+  auto rule = math::QuadratureSet1D::gauss_legendre(SPAN_LENGTH_POINTS);
+  rule->to_(options);
+
+  c10::SmallVector<torch::Tensor, 3> lengths;
+  for (int64_t d = 0; d < ndim; d++) {
+    // Sub-intervals of every span between distinct knots, integrated with
+    // the Gauss-Legendre rule (the speed of a NURBS edge is not polynomial)
+    auto unique =
+      std::get<0>(basis_[d].get_unique_knots_and_multiplicity()).to(options);
+    const int64_t num_spans = unique.numel() - 1;
+    auto frac = torch::arange(SPAN_LENGTH_SUBINTERVALS, options) /
+                static_cast<double>(SPAN_LENGTH_SUBINTERVALS);
+    auto lo = unique.slice(0, 0, -1).unsqueeze(1);
+    auto width = (unique.slice(0, 1) - unique.slice(0, 0, -1)).unsqueeze(1);
+    auto breakpoints = torch::cat(
+      {(lo + width * frac.unsqueeze(0)).reshape(-1), unique.slice(0, -1)});
+    auto [points, weights] = rule->map_to_spans(breakpoints);
+    const int64_t num_points = points.numel();
+
+    // Every edge along d: the other coordinates at their first or last knot
+    auto length = torch::zeros({num_spans}, options);
+    const int64_t num_edges = int64_t {1} << (ndim - 1);
+    for (int64_t e = 0; e < num_edges; e++) {
+      auto coords = torch::empty({num_points, ndim}, options);
+      int64_t bit = 0;
+      for (int64_t k = 0; k < ndim; k++) {
+        if (k == d) {
+          coords.select(1, k).copy_(points);
+          continue;
+        }
+        const auto& U = basis_[k].get_knotvector();
+        const bool upper = (e >> bit++) & 1;
+        coords.select(1, k).fill_(upper ? U[-1] : U[0]);
+      }
+      auto speed = evaluate_jacobian(coords).select(2, d).norm(2, 1);
+      auto edge = (speed * weights).reshape({num_spans, -1}).sum(1);
+      length = torch::maximum(length, edge);
+    }
+    lengths.push_back(length);
+  }
+  return lengths;
+}
+
+Patch Patch::refine_to_size(double h, const std::vector<int64_t>& degrees) const
+{
+  is_finalized_or_error("refine_to_size");
+  if (!(h > 0)) {
+    throw utils::runtime_error(
+      *this, error_context("refine_to_size"), "`h` must be positive");
+  }
+
+  // Pieces per span: its longest edge over h, rounded up (the 1e-9 keeps an
+  // extent that is an exact multiple of h from gaining a piece to round-off)
+  const auto lengths = span_lengths();
+  std::vector<std::vector<int64_t>> factors(lengths.size());
+  for (size_t d = 0; d < lengths.size(); d++) {
+    auto L = lengths[d].to(torch::kCPU, torch::kFloat64).contiguous();
+    const double* l = L.data_ptr<double>();
+    for (int64_t i = 0; i < L.numel(); i++) {
+      factors[d].push_back(std::max<int64_t>(
+        1, static_cast<int64_t>(std::ceil(l[i] / h - SIZE_ROUNDING))));
+    }
+  }
+
+  // Elevation first, as igakit's cad.refine, which also never lowers a
+  // degree (a NURBS arc stays quadratic at degree 1). Elevation keeps the
+  // distinct knots, so the spans, and the factors' order, are unchanged
+  if (degrees.empty())
+    return refine_spans(factors, "refine_to_size");
+  if (degrees.size() != lengths.size()) {
+    throw utils::runtime_error(*this, error_context("refine_to_size"),
+      "`degrees` must be empty or have one entry per parametric dimension");
+  }
+  std::vector<int64_t> targets(degrees.size());
+  for (size_t d = 0; d < degrees.size(); d++)
+    targets[d] = std::max(degrees[d], basis_[d].get_degree());
+  return elevate_degree(targets).refine_spans(factors, "refine_to_size");
 }
 
 Patch Patch::elevate_degree(const std::vector<int64_t>& degrees) const

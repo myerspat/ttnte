@@ -116,6 +116,20 @@ void register_Patch(py::module_& m)
         "(NURBS Book A5.9); the continuity across existing knots is kept. "
         "elevate_degree(degree).refine(factor) is igakit's "
         "cad.refine(nrb, factor, degree). Keeps the fill and fixed source.")
+      .def(
+        "span_lengths",
+        [](const Patch& self) {
+          const auto lengths = self.span_lengths();
+          return std::vector<torch::Tensor>(lengths.begin(), lengths.end());
+        },
+        "Physical length of every knot span along each parametric direction "
+        "(the longest boundary edge along it).")
+      .def("refine_to_size", &Patch::refine_to_size, py::arg("h"),
+        py::arg("degrees") = std::vector<int64_t> {},
+        "Split every knot span into ceil(L / h) equal parametric pieces, L "
+        "its length (span_lengths()), after elevating to `degrees` if "
+        "given: the Big Ten builder's cad.refine(v, ceil(extent / h), "
+        "degree). Keeps the fill and fixed source.")
       .def("split_elements", &Patch::split_elements,
         "Split into single-element (Bezier) patches, one per knot span, for "
         "fully discontinuous (FDG) meshes. Elements inherit the fill and "

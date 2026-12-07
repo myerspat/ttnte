@@ -972,3 +972,119 @@ def test_patch_elevate_degree_checks_and_carry_over(device, dtype):
     )
     with pytest.raises(RuntimeError, match="projected fixed source"):
         patch.elevate_degree([3, 3])
+
+
+# =============================================================================
+# Refinement to a target size (Patch.span_lengths, Patch.refine_to_size)
+
+
+def _span_tols(dtype):
+    return (1e-12, 1e-12) if dtype == torch.float64 else (1e-5, 1e-5)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_span_lengths(device, dtype):
+    """Span lengths are the longest boundary edge along each direction: exact
+    for arcs (NURBS) and straight edges, per span for several spans."""
+    from igakit import cad
+
+    shapes = _igakit_shapes()
+    atol, rtol = _span_tols(dtype)
+
+    def lengths(nrb):
+        patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+        return [t.cpu().double() for t in patch.span_lengths()]
+
+    def check(actual, expected):
+        torch.testing.assert_close(
+            actual, torch.tensor(expected, dtype=torch.float64), atol=atol, rtol=rtol
+        )
+
+    # Quarter arc of radius 2
+    check(lengths(shapes["arc"])[0], [np.pi])
+    # Quarter annulus r in [1, 3]: the outer arc, and the radial edge
+    angle, radial = lengths(shapes["quarter_annulus"])
+    check(angle, [1.5 * np.pi])
+    check(radial, [2.0])
+    # Quarter disk of radius 2 (one edge collapses to the center)
+    angle, radial = lengths(shapes["quarter_disk"])
+    check(angle, [np.pi])
+    check(radial, [2.0])
+    # Extruded by -4 (downward, as the Big Ten levels)
+    angle, radial, axial = lengths(shapes["extruded_annulus"])
+    check(angle, [1.5 * np.pi])
+    check(radial, [2.0])
+    check(axial, [4.0])
+    # Full circle of radius 1.5: four quarter spans
+    check(lengths(cad.circle(radius=1.5))[0], [0.75 * np.pi] * 4)
+    # Unequal spans of a straight line: knots 0, 0.1, 0.5, 1 on length 10
+    line_ = cad.line((0, 0), (10, 0)).elevate(0, 1).refine(0, [0.1, 0.5])
+    check(lengths(line_)[0], [1.0, 4.0, 5.0])
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("h", [0.7, 1.0, 1.3, 2.5])
+def test_patch_refine_to_size_matches_big_ten_rule(device, dtype, h):
+    """refine_to_size(h, degrees) is the Big Ten builder's
+    cad.refine(v, factor=ceil(extent / h - 1e-9), degree): angle by the outer
+    arc, radius and height by their extents (h = 1 divides the radial and
+    axial extents exactly, which must not gain a piece)."""
+    from igakit import cad
+
+    nrb = _igakit_shapes()["extruded_annulus"]  # r in [1, 3], height 4
+    factor = [
+        max(1, int(np.ceil(extent / h - 1e-9))) for extent in (1.5 * np.pi, 2.0, 4.0)
+    ]
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    patch.fill_id = 12345
+    refined = patch.refine_to_size(h, [2, 2, 2])
+    _assert_same_patch(
+        refined,
+        Patch.from_igakit(
+            cad.refine(nrb, factor=factor, degree=2), device=device, dtype=dtype
+        ),
+        3,
+    )
+    assert refined.fill_id == 12345
+
+    # Without degrees the degree is kept
+    kept = patch.refine_to_size(h)
+    assert [kept.basis[d].degree for d in range(3)] == list(nrb.degree)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_refine_to_size_per_span(device, dtype):
+    """Each knot span gets its own factor (igakit's per-span factor arrays)."""
+    from igakit import cad
+
+    nrb = cad.line((0, 0), (10, 0)).elevate(0, 1).refine(0, [0.1, 0.5])  # 1, 4, 5
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    refined = patch.refine_to_size(2.0)
+    expected = cad.refine(nrb, factor=[np.array([1, 2, 3])])
+    _assert_same_patch(
+        refined, Patch.from_igakit(expected, device=device, dtype=dtype), 1
+    )
+
+    with pytest.raises(RuntimeError, match="must be positive"):
+        patch.refine_to_size(0.0)
+    with pytest.raises(RuntimeError, match="must be positive"):
+        patch.refine_to_size(-1.0)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_refine_to_size_never_lowers_degree(device, dtype):
+    """Degrees are least degrees, as igakit's cad.refine: a quadratic arc asked for
+    degree 1 stays quadratic, the linear directions are kept."""
+    from igakit import cad
+
+    nrb = _igakit_shapes()["extruded_annulus"]  # degrees (2, 1, 1)
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    _assert_same_patch(
+        patch.refine_to_size(1.0, [1, 1, 1]),
+        Patch.from_igakit(
+            cad.refine(nrb, factor=[5, 2, 4], degree=1), device=device, dtype=dtype
+        ),
+        3,
+    )
+    with pytest.raises(RuntimeError, match="one entry per parametric dimension"):
+        patch.refine_to_size(1.0, [2, 2])
