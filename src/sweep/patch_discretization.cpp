@@ -466,16 +466,22 @@ void PatchDiscretization::build_view()
   }
 }
 
-FacePoints PatchDiscretization::evaluate_face(
-  int64_t dim, bool is_upper, const torch::Tensor& u) const
+namespace {
+
+/// @brief evaluate_face() from the face's data alone: its K = ndim - 1
+/// tangential bases, the (Nf, ndim) control points and (Nf) control weights
+/// (undefined if not rational) of its dofs in C order over `shape`.
+FacePoints evaluate_face_data(const std::vector<cad::BSplineBasis>& bases,
+  const std::vector<int64_t>& shape, const torch::Tensor& ctrlpts,
+  const torch::Tensor& control_weights, int64_t ndim, int64_t dim,
+  bool is_upper, double orientation, const torch::Tensor& u)
 {
   const std::string ctx = "ttnte::sweep::PatchDiscretization::evaluate_face";
-  if (ndim_ < 2) {
+  if (ndim < 2) {
     throw utils::runtime_error(ctx, "1-D patches have point faces");
   }
   auto opts = torch::TensorOptions().dtype(torch::kFloat64);
-  const auto& face = faces_.at(2 * dim + (is_upper ? 1 : 0));
-  const int64_t K = ndim_ - 1;
+  const int64_t K = ndim - 1;
   const int64_t Q = u.size(0);
   if (u.dim() != 2 || u.size(1) != K) {
     throw utils::runtime_error(
@@ -488,11 +494,8 @@ FacePoints PatchDiscretization::evaluate_face(
   auto N = torch::ones({Q, 1}, opts);
   std::vector<torch::Tensor> dN(K, torch::ones({Q, 1}, opts));
   auto index = torch::zeros({Q, 1}, torch::kInt64);
-  int64_t k = 0;
-  for (int64_t d = 0; d < ndim_; d++) {
-    if (d == dim)
-      continue;
-    const auto& basis = bases_[d];
+  for (int64_t k = 0; k < K; k++) {
+    const auto& basis = bases[k];
     const int64_t p = basis.get_degree();
     auto x = uu.select(1, k).contiguous();
     auto spans = basis.find_spans(x);
@@ -507,17 +510,16 @@ FacePoints PatchDiscretization::evaluate_face(
     for (int64_t j = 0; j < K; j++)
       dN[j] = outer(dN[j], j == k ? dv : v);
     N = outer(N, v);
-    index = (index.unsqueeze(2) * face.shape[k] + local.unsqueeze(1))
-              .reshape({Q, -1});
-    k++;
+    index =
+      (index.unsqueeze(2) * shape[k] + local.unsqueeze(1)).reshape({Q, -1});
   }
   auto dNs = torch::stack(dN, -1); // (Q, A, K)
 
   FacePoints out;
   out.index = index.contiguous();
-  if (control_weights_.defined()) {
+  if (control_weights.defined()) {
     // NURBS quotient rule with the face's control weights
-    auto w = control_weights_.index({face.dofs}).index({index});
+    auto w = control_weights.index({index});
     auto W = (w * N).sum(1, true);
     auto dW = (w.unsqueeze(-1) * dNs).sum(1, true);
     out.R = w * N / W;
@@ -529,12 +531,12 @@ FacePoints PatchDiscretization::evaluate_face(
   }
 
   // Points, tangents and the scaled outward normal, as in the constructor
-  auto Pf = ctrlpts_.index({face.dofs}).index({index}); // (Q, A, phys)
+  auto Pf = ctrlpts.index({index}); // (Q, A, phys)
   out.x = torch::einsum("qa,qai->qi", {out.R, Pf});
   auto T = torch::einsum("qak,qai->qki", {dNs, Pf}); // (Q, K, phys)
-  const double sign = orientation_ * (is_upper ? 1.0 : -1.0);
+  const double sign = orientation * (is_upper ? 1.0 : -1.0);
   const double orient = sign * ((dim % 2 != 0) ? -1.0 : 1.0);
-  if (ndim_ == 2) {
+  if (ndim == 2) {
     auto t = T.select(1, 0);
     out.normal = orient * torch::stack({t.select(1, 1), -t.select(1, 0)}, 1);
   } else {
@@ -544,6 +546,46 @@ FacePoints PatchDiscretization::evaluate_face(
   out.R = out.R.contiguous();
   out.normal = out.normal.contiguous();
   return out;
+}
+
+} // namespace
+
+FacePoints PatchDiscretization::evaluate_face(
+  int64_t dim, bool is_upper, const torch::Tensor& u) const
+{
+  if (ndim_ < 2) {
+    throw utils::runtime_error(
+      "ttnte::sweep::PatchDiscretization::evaluate_face",
+      "1-D patches have point faces");
+  }
+  const auto& face = faces_.at(2 * dim + (is_upper ? 1 : 0));
+  std::vector<cad::BSplineBasis> bases;
+  for (int64_t d = 0; d < ndim_; d++)
+    if (d != dim)
+      bases.push_back(bases_[d]);
+  return evaluate_face_data(bases, face.shape, ctrlpts_.index({face.dofs}),
+    control_weights_.defined() ? control_weights_.index({face.dofs})
+                               : torch::Tensor(),
+    ndim_, dim, is_upper, orientation_, u);
+}
+
+FacePoints PatchDiscretization::evaluate_face(const cad::Patch& face,
+  int64_t ndim, int64_t dim, bool is_upper, double orientation,
+  const torch::Tensor& u)
+{
+  auto opts = torch::TensorOptions().dtype(torch::kFloat64);
+  const auto& bases = face.get_basis();
+  auto sizes = face.get_ctrlpts_sizes();
+  std::vector<int64_t> shape(sizes.begin(), sizes.end() - 1);
+  // As the constructor reads the patch: control points in float64, then
+  // the face's rows
+  auto ctrlpts = face.get_ctrlpts().to(opts).reshape({-1, ndim});
+  torch::Tensor weights;
+  if (face.is_rational())
+    weights = face.get_weights().to(opts).reshape({-1});
+  return evaluate_face_data(
+    std::vector<cad::BSplineBasis>(bases.begin(), bases.end()), shape, ctrlpts,
+    weights, ndim, dim, is_upper, orientation, u);
 }
 
 void PatchDiscretization::set_face_quadrature(int64_t dim, bool is_upper,

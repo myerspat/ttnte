@@ -161,3 +161,90 @@ def test_eigenvalue(kw):
     )
     assert abs(k - k_ref) < 1e-10
     assert _rel_diff(_gather(phi), ref) < 1e-9
+
+
+# Per-patch refinement of the quarter circle making every interface between patches
+# non-conforming (non-nested spans on both sides)
+NONCONFORMING = [(2, 2), (3, 3), (3, 2), (2, 3)]
+
+
+def _cull(mesh, partition):
+    """This rank's part of the whole mesh, as TransportDriver.distribute() leaves it."""
+    keep = [g for g in sorted(partition) if partition[g] == COMM.rank]
+    mesh.cull_blocks(torch.tensor(keep, dtype=torch.int64), partition)
+    return mesh
+
+
+@pytest.mark.mpi(min_size=2)
+@pytest.mark.parametrize("case", ["pdg", "fdg", "nonconforming"])
+def test_distributed_mesh(case):
+    """Setup() on a mesh distributed already (each rank holds and discretizes only its
+    patches; neighbors on other ranks are read from their faces) builds the single-rank
+    sweeper's graph bit for bit (gathered interface weights, lagged edges) and solves
+    the same problem.
+
+    Round-robin puts interfaces on rank boundaries with either side first,
+    including non-conforming ones, whose shared quadrature and normals the
+    second side's rank then builds from the first's face alone.
+    """
+    torch.set_default_dtype(torch.float64)
+    fills, xs = _xs()
+    qset = _qset(4)
+
+    def build():
+        if case == "nonconforming":
+            return _quarter_circle(fills, None, False, factors=NONCONFORMING)
+        return _quarter_circle(fills, 2, case == "fdg")
+
+    kw = dict(local_solver=LocalSolverType.DENSE_LU)
+    ref, _, serial = _solve(build(), xs, qset, True, **kw)
+    whole = build()
+    partition = _round_robin(whole)
+    if case == "nonconforming":
+        conns = [
+            c
+            for b in whole.blocks
+            for d in range(2)
+            for up in (False, True)
+            for c in b.get_boundary_info(d, up).connections
+        ]
+        assert conns and not any(c.conforming for c in conns)
+    mesh = _cull(build(), partition)
+    assert len(mesh.blocks) < whole.global_num_blocks
+    phi, _, sweeper = _solve(mesh, xs, qset, False, **kw)
+    assert sorted(phi) == sorted(g for g, r in partition.items() if r == COMM.rank)
+
+    a, b = sweeper.graph, serial.graph
+    assert a.num_nodes == b.num_nodes
+    assert len(a.interfaces) == len(b.interfaces)
+    for x, y in zip(a.interfaces, b.interfaces):
+        assert (x.first, x.second, x.tolerance) == (y.first, y.second, y.tolerance)
+        assert torch.equal(x.forward_weight, y.forward_weight)
+        assert torch.equal(x.backward_weight, y.backward_weight)
+    for x, y in zip(a.angle_sets, b.angle_sets):
+        assert torch.equal(x.directions, y.directions)
+        assert list(x.forward) == list(y.forward)
+        assert list(x.backward) == list(y.backward)
+    assert (a.num_weight_lagged, a.num_cycle_lagged) == (
+        b.num_weight_lagged,
+        b.num_cycle_lagged,
+    )
+    assert _rel_diff(_gather(phi), ref) < 1e-10
+
+    # Partitioning the whole mesh in setup() takes the same path. Multi-rank solves are
+    # not bitwise reproducible (message arrival order), even on one path: ~1e-15
+    phi_whole, _, _ = _solve(build(), xs, qset, False, partition=partition, **kw)
+    for g in phi:
+        diff = (phi[g] - phi_whole[g]).abs().max() / phi_whole[g].abs().max()
+        assert diff < 1e-13
+
+
+def test_distributed_mesh_needs_every_rank():
+    """A distributed mesh cannot be swept by one rank alone."""
+    torch.set_default_dtype(torch.float64)
+    fills, xs = _xs()
+    mesh = _cull(_quarter_circle(fills, 2, False), {g: 1 for g in range(4)} | {0: 0})
+    if COMM.rank != 0:
+        return
+    with pytest.raises(RuntimeError, match="distributed over several ranks"):
+        _solve(mesh, xs, _qset(2), True)

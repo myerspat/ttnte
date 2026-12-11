@@ -421,8 +421,10 @@ private:
   /// @return (Nf) index of the neighbor face dof for each dof of this face,
   /// mirroring NeighborCoupling::set_recv_buffer() (permute, then flip the
   /// perpendicular dims).
+  /// @param nb_shape The neighbor face's grid (FaceGeometry::shape; for a
+  /// neighbor on another rank, that of NeighborInfo::neighbor_face).
   torch::Tensor build_trace_map(size_t dim, const mesh::NeighborInfo& conn,
-    const PatchDiscretization& nb) const;
+    const std::vector<int64_t>& nb_shape) const;
 
   /// @return (N_Omega) index of the specular reflection of each direction on
   /// an axis-aligned face.
@@ -732,13 +734,14 @@ private:
   /// the patch connectivity graph weighted by patch dofs) and cull the mesh
   /// to this rank's blocks. The caller's mesh stays culled: a later setup()
   /// on more than one rank needs a fresh full mesh.
-  /// @return The rank of every node.
+  /// @brief Partition the whole mesh (set_partition(), else METIS) and cull
+  /// it to this rank's patches.
   /// TODO: (1) a measured per-patch sweep time would weigh patches better
   /// than their dofs (local solver cost differs, e.g. curved patches).
   /// (2) Edge weights (communication): the number of face dofs per
   /// interface. Without them METIS treats a tiny face and a large face as
   /// equal cuts.
-  std::vector<int> partition(const std::vector<PatchState>& nodes);
+  void partition();
 
   /// @brief Build one sweep DAG per group set: one task per (direction
   /// block, chunk), plus MPI receive/send tasks for cross-rank interfaces.
@@ -798,9 +801,13 @@ public:
   }
 
   /// @brief Build the patch discretizations, sweep graph and task DAG. On
-  /// several MPI ranks the mesh must be complete on every rank: the global
-  /// sweep graph is built first, then the mesh is partitioned (see
-  /// set_partition()) and culled to this rank's patches.
+  /// several MPI ranks the mesh is either whole on every rank, then
+  /// partitioned (see set_partition()) and culled to this rank's patches, or
+  /// distributed already (Mesh::cull_blocks(), e.g. by
+  /// TransportDriver.distribute(), possibly refined or split after). Each
+  /// rank discretizes only its own patches; the global sweep graph is built
+  /// from interface weights gathered from every rank, and faces of other
+  /// ranks' patches are read from NeighborInfo::neighbor_face.
   /// @param qset Angular quadrature (the one the TT solver uses).
   /// @param config Sweep configuration.
   /// @param chunks Optional GID -> chunk id map grouping units into tasks

@@ -243,6 +243,21 @@ public:
   FacePoints evaluate_face(
     int64_t dim, bool is_upper, const torch::Tensor& u) const;
 
+  /// @brief Evaluate a face's basis and geometry at arbitrary points from
+  /// the face alone (e.g. a neighbor's face on another rank, see
+  /// mesh::NeighborInfo::neighbor_face): the same arithmetic as the member
+  /// overload, so a face of a patch gives the same values bit for bit.
+  /// @param face The face as a patch (its tangential parameters, in order).
+  /// @param ndim Parametric dimension of the patch the face belongs to.
+  /// @param dim Parametric dimension the face is normal to in that patch.
+  /// @param is_upper Upper or lower face.
+  /// @param orientation The patch's orientation
+  /// (cad::Patch::get_orientation()).
+  /// @param u (Q, ndim - 1) parametric coordinates in the face's parameters.
+  /// @return Basis values, physical points and scaled outward normals.
+  static FacePoints evaluate_face(const cad::Patch& face, int64_t ndim,
+    int64_t dim, bool is_upper, double orientation, const torch::Tensor& u);
+
   /// @brief Replace the quadrature of a face, e.g. by one shared with the
   /// neighbor across a non-conforming interface so both sides integrate
   /// the interface flux with the same points, weights and normals.

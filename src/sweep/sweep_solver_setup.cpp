@@ -20,19 +20,65 @@ constexpr double AXIS_ALIGNED_TOL = TTNTE_AXIS_ALIGNED_TOL;
 /// Largest 1 - cos between a reflected direction and its quadrature match.
 constexpr double REFLECTION_MATCH_TOL = TTNTE_REFLECTION_MATCH_TOL;
 
+/// @return Every rank's rows of `row` doubles, concatenated in rank order.
+std::vector<double> allgather_rows(const parallel::Communicator& comm,
+  const std::vector<double>& rows, int64_t row)
+{
+  const int size = comm.size();
+  int count = static_cast<int>(rows.size() / row);
+  std::vector<int> counts(size);
+  comm.allgather(&count, 1, counts.data(), 1);
+  const int max_count = *std::max_element(counts.begin(), counts.end());
+  std::vector<double> send(static_cast<size_t>(max_count * row), 0.0);
+  std::copy(rows.begin(), rows.end(), send.begin());
+  std::vector<double> recv(send.size() * size);
+  comm.allgather(send.data(), static_cast<int>(send.size()), recv.data(),
+    static_cast<int>(send.size()));
+  std::vector<double> out;
+  for (int r = 0; r < size; r++) {
+    const auto* begin = recv.data() + static_cast<size_t>(r) * send.size();
+    out.insert(out.end(), begin, begin + counts[r] * row);
+  }
+  return out;
+}
+
+/// @return The mapping by which face B reads face A's data, from `mapping`,
+/// by which face A (normal to dim_a of an ndim patch) reads face B's
+/// (normal to dim_b): the inverse permutation, and each flip moved to B's
+/// tangential dimension.
+mesh::BoundaryMapping inverse_mapping(const mesh::BoundaryMapping& mapping,
+  int64_t ndim, int64_t dim_a, int64_t dim_b)
+{
+  mesh::BoundaryMapping inverse;
+  inverse.perm.assign(ndim, 0);
+  inverse.flip.assign(ndim - 1, false);
+  for (int64_t d = 0; d < ndim; d++)
+    inverse.perm[mapping.perm[d]] = d;
+  int64_t k = 0;
+  for (int64_t da = 0; da < ndim; da++) {
+    if (da == dim_a)
+      continue;
+    const int64_t db = mapping.perm[da];
+    inverse.flip[db - (db > dim_b ? 1 : 0)] = mapping.flip[k++];
+  }
+  return inverse;
+}
+
 } // namespace
 
 torch::Tensor SweepSolver::build_trace_map(size_t dim,
-  const mesh::NeighborInfo& conn, const PatchDiscretization& nb) const
+  const mesh::NeighborInfo& conn, const std::vector<int64_t>& nb_shape) const
 {
-  const auto& nb_face = nb.face(conn.dim, conn.is_upper);
   if (ndim_ == 1) {
     return torch::zeros({1}, torch::kInt64);
   }
-  const auto& nb_shape = nb.shape();
-  auto grid = torch::arange(nb.num_dofs(), torch::kInt64).reshape(nb_shape);
-  auto face =
-    grid.narrow(conn.dim, conn.is_upper ? nb_shape[conn.dim] - 1 : 0, 1);
+  // The neighbor's face dofs (C order over its face grid) as a volume slab
+  // of thickness one in its face's dimension, read through the mapping
+  const int64_t nf = std::accumulate(
+    nb_shape.begin(), nb_shape.end(), int64_t {1}, std::multiplies<int64_t>());
+  auto face = torch::arange(nf, torch::kInt64)
+                .reshape(nb_shape)
+                .unsqueeze(static_cast<int64_t>(conn.dim));
   std::vector<int64_t> perm(conn.mapping.perm.begin(), conn.mapping.perm.end());
   bool needs_perm = false;
   for (size_t k = 0; k < perm.size(); k++)
@@ -50,18 +96,7 @@ torch::Tensor SweepSolver::build_trace_map(size_t dim,
   }
   if (!flip_dims.empty())
     face = face.flip(flip_dims);
-
-  auto volume_index = face.flatten();
-  auto lookup = torch::full({nb.num_dofs()}, -1, torch::kInt64);
-  lookup.index_put_(
-    {nb_face.dofs}, torch::arange(nb_face.num_dofs(), torch::kInt64));
-  auto map = lookup.index({volume_index});
-  if ((map < 0).any().template item<bool>()) {
-    throw utils::runtime_error(ctx("setup"),
-      "Interface mapping does not land on the neighbor's face (non-"
-      "conforming interface?)");
-  }
-  return map;
+  return face.flatten().contiguous();
 }
 
 torch::Tensor SweepSolver::build_reflection(const FaceGeometry& face) const
@@ -303,11 +338,8 @@ void SweepSolver::reset_state(bool unit_scalar_flux)
   certification_seconds_ = 0.0;
 }
 
-std::vector<int> SweepSolver::partition(const std::vector<PatchState>& nodes)
+void SweepSolver::partition()
 {
-  std::vector<int> rank(nodes.size(), comm_.rank());
-  if (comm_.size() == 1)
-    return rank;
   std::unordered_map<int64_t, int> gid2rank = partition_;
   if (gid2rank.empty()) {
     // Vertex weights: a patch's sweep work scales with its dofs (the
@@ -325,19 +357,17 @@ std::vector<int> SweepSolver::partition(const std::vector<PatchState>& nodes)
         .second;
   }
   std::vector<int64_t> keep;
-  for (size_t i = 0; i < nodes.size(); i++) {
-    auto it = gid2rank.find(nodes[i].gid);
+  for (const auto& block : mesh_->get_blocks()) {
+    const int64_t gid = block->get_gid();
+    auto it = gid2rank.find(gid);
     if (it == gid2rank.end() || it->second < 0 || it->second >= comm_.size()) {
-      throw utils::runtime_error(
-        ctx("setup"), "The partition has no valid rank for GID " +
-                        std::to_string(nodes[i].gid));
+      throw utils::runtime_error(ctx("setup"),
+        "The partition has no valid rank for GID " + std::to_string(gid));
     }
-    rank[i] = it->second;
-    if (rank[i] == comm_.rank())
-      keep.push_back(nodes[i].gid);
+    if (it->second == comm_.rank())
+      keep.push_back(gid);
   }
   mesh_->cull_blocks(torch::tensor(keep, torch::kInt64), gid2rank);
-  return rank;
 }
 
 void SweepSolver::build_dag()
@@ -633,26 +663,65 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
   patches_.clear();
   gid_to_local_.clear();
 
+  // The mesh this rank sweeps: the whole mesh is partitioned here (METIS
+  // or set_partition()) and culled; a mesh distributed already (e.g. by
+  // TransportDriver.distribute(), then refined or split locally) is used as
+  // it is. Either way only this rank's patches are discretized below.
   const bool distributed = comm_.size() > 1;
-  if (distributed &&
-      mesh_->get_blocks().size() != mesh_->get_global_num_blocks()) {
+  const auto num_nodes = static_cast<int64_t>(mesh_->get_global_num_blocks());
+  const bool whole =
+    static_cast<int64_t>(mesh_->get_blocks().size()) == num_nodes;
+  if (!whole && !distributed) {
     throw utils::runtime_error(ctx("setup"),
-      "Multi-rank sweeps need the full (undistributed) mesh on every rank: "
-      "setup() builds the global sweep graph, then partitions the mesh");
+      "The mesh is distributed over several ranks: set up the sweeper on all "
+      "of them");
+  }
+  if (whole && distributed) {
+    partition();
+  } else if (distributed) {
+    for (const auto& [gid, rank] : partition_) {
+      auto it = mesh_->get_gid2rank().find(gid);
+      if (it == mesh_->get_gid2rank().end() || it->second != rank) {
+        throw utils::runtime_error(ctx("setup"),
+          "set_partition() disagrees with the partition of the distributed "
+          "mesh");
+      }
+    }
+  }
+  node_rank_.assign(num_nodes, comm_.rank());
+  if (distributed) {
+    const auto& gid2rank = mesh_->get_gid2rank();
+    for (int64_t g = 0; g < num_nodes; g++) {
+      auto it = gid2rank.find(g);
+      if (it == gid2rank.end() || it->second < 0 ||
+          it->second >= comm_.size()) {
+        throw utils::runtime_error(ctx("setup"),
+          "The partition has no valid rank for GID " + std::to_string(g));
+      }
+      node_rank_[g] = it->second;
+    }
   }
 
   std::tie(omega_, omega3_, weights_) = discrete_ordinates(*qset_, ndim_);
   const int64_t num_directions = omega_.size(0);
 
-  // Every patch of the mesh is a node of the global sweep graph (cycles
-  // must be broken consistently across ranks); only this rank's patches
-  // are kept after partitioning
-  std::vector<PatchState> nodes;
-  std::unordered_map<int64_t, size_t> gid_to_node;
+  // This rank's patches, in GID order. Every patch of the mesh is a node
+  // of the global sweep graph (cycles must be broken consistently across
+  // ranks), numbered by its GID.
+  std::vector<typename cad::Patch::Ptr> local_blocks(
+    mesh_->get_blocks().begin(), mesh_->get_blocks().end());
+  std::sort(local_blocks.begin(), local_blocks.end(),
+    [](const auto& a, const auto& b) { return a->get_gid() < b->get_gid(); });
+  node_to_local_.assign(num_nodes, -1);
   int64_t num_orders = 1;
-  for (const auto& block : mesh_->get_blocks()) {
+  for (const auto& block : local_blocks) {
     PatchState P;
     P.gid = block->get_gid();
+    if (P.gid < 0 || P.gid >= num_nodes || node_rank_[P.gid] != comm_.rank()) {
+      throw utils::runtime_error(
+        ctx("setup"), "Block " + std::to_string(P.gid) +
+                        " is not this rank's in the mesh's partition");
+    }
     P.block = block;
     P.disc = PatchDiscretization::create(*block);
     const auto& mat = xs_server_->get_material(block->get_fill_id());
@@ -668,7 +737,7 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
                     .unsqueeze(0)
                     .contiguous();
     }
-    if (!nodes.empty() && P.sigma_t.size(0) != num_groups_)
+    if (!patches_.empty() && P.sigma_t.size(0) != num_groups_)
       throw utils::runtime_error(
         ctx("setup"), "All materials must have the same number of groups");
     num_groups_ = P.sigma_t.size(0);
@@ -694,8 +763,43 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
       P.external = q.contiguous();
       has_external_ = true;
     }
-    gid_to_node[P.gid] = nodes.size();
-    nodes.push_back(std::move(P));
+    node_to_local_[P.gid] = static_cast<int64_t>(patches_.size());
+    gid_to_local_[P.gid] = patches_.size();
+    patches_.push_back(std::move(P));
+  }
+
+  // What the whole mesh has (fission, sources, scattering orders, groups),
+  // and every patch's orientation (the normals of other ranks' faces)
+  std::unordered_map<int64_t, double> orientation;
+  {
+    std::vector<double> flags = {has_fission_ ? 1.0 : 0.0,
+      has_external_ ? 1.0 : 0.0, static_cast<double>(num_orders),
+      patches_.empty() ? -1.0 : static_cast<double>(num_groups_)};
+    std::vector<double> rows;
+    for (const auto& P : patches_) {
+      rows.push_back(static_cast<double>(P.gid));
+      rows.push_back(P.block->get_orientation());
+    }
+    if (distributed) {
+      flags = allgather_rows(comm_, flags, 4);
+      rows = allgather_rows(comm_, rows, 2);
+    }
+    int64_t groups = -1;
+    for (size_t r = 0; r < flags.size(); r += 4) {
+      has_fission_ = has_fission_ || flags[r] != 0.0;
+      has_external_ = has_external_ || flags[r + 1] != 0.0;
+      num_orders = std::max(num_orders, static_cast<int64_t>(flags[r + 2]));
+      const auto g = static_cast<int64_t>(flags[r + 3]);
+      if (g < 0)
+        continue;
+      if (groups >= 0 && g != groups)
+        throw utils::runtime_error(
+          ctx("setup"), "All materials must have the same number of groups");
+      groups = g;
+    }
+    num_groups_ = groups;
+    for (size_t r = 0; r < rows.size(); r += 2)
+      orientation[static_cast<int64_t>(rows[r])] = rows[r + 1];
   }
 
   std::tie(harmonics_, moment_order_) =
@@ -706,38 +810,96 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
   harmonics_ = harmonics_.contiguous();
   omega_ = omega_.contiguous();
 
+  // The neighbor across a connection: its face as a patch, for a neighbor
+  // on another rank (kept by Mesh::cull_blocks())
+  auto remote_face = [&](const mesh::NeighborInfo& conn) {
+    if (!conn.neighbor_face) {
+      throw utils::runtime_error(ctx("setup"),
+        "The connection to patch " + std::to_string(conn.gid) +
+          " on another rank carries no face of it (Mesh::cull_blocks() keeps "
+          "one)");
+    }
+    if (!conn.neighbor_face->is_finalized())
+      conn.neighbor_face->finalize();
+    return conn.neighbor_face;
+  };
+
   // Non-conforming interfaces: both faces integrate with one shared
   // quadrature (union of the knot spans, the larger degree), the second
   // face with the exact negative of the first's normal, so the outflow of
-  // one side is the inflow of the other
+  // one side is the inflow of the other. A side on another rank is
+  // evaluated from its face, with the same arithmetic, so both ranks build
+  // the same quadrature and normals.
+  struct Side {
+    int64_t local = -1;
+    int64_t gid = -1;
+    int64_t dim = 0;
+    bool is_upper = false;
+    typename cad::Patch::Ptr face;
+  };
+  auto tangential_bases = [&](const Side& side) {
+    std::vector<cad::BSplineBasis> bases;
+    if (side.local < 0) {
+      const auto& b = side.face->get_basis();
+      bases.assign(b.begin(), b.end());
+    } else {
+      for (int64_t d = 0; d < ndim_; d++)
+        if (d != side.dim)
+          bases.push_back(patches_[side.local].disc->basis(d));
+    }
+    return bases;
+  };
+  auto face_of = [&](const Side& side) {
+    return side.local < 0 ? side.face
+                          : patches_[side.local].block->get_boundary(
+                              side.dim, side.is_upper);
+  };
+  auto evaluate = [&](const Side& side, const torch::Tensor& u) {
+    return side.local < 0
+             ? PatchDiscretization::evaluate_face(*side.face, ndim_, side.dim,
+                 side.is_upper, orientation.at(side.gid), u)
+             : patches_[side.local].disc->evaluate_face(
+                 side.dim, side.is_upper, u);
+  };
   std::map<std::pair<size_t, int64_t>, std::array<torch::Tensor, 6>> couplings;
-  for (size_t i = 0; i < nodes.size() && ndim_ > 1; i++) {
-    auto& P = nodes[i];
+  for (size_t i = 0; i < patches_.size() && ndim_ > 1; i++) {
     for (int64_t dim = 0; dim < ndim_; dim++) {
       for (bool is_upper : {false, true}) {
+        const auto& P = patches_[i];
         const auto& info = P.block->get_boundary_info(dim, is_upper);
         if (info.get_type() != physics::BoundaryType::INTERNAL ||
             info.get_connections().size() != 1)
           continue;
         const auto& conn = info.get_connections()[0];
-        if (conn.conforming || P.gid > conn.gid)
+        if (conn.conforming)
           continue;
-        const size_t j = gid_to_node.at(conn.gid);
-        auto& Q = nodes[j];
+        const int64_t j = node_to_local_.at(conn.gid);
+        const bool own_first = P.gid < conn.gid;
+        // A local pair is done once, from its first patch
+        if (!own_first && j >= 0)
+          continue;
+        Side own {static_cast<int64_t>(i), P.gid, dim, is_upper, nullptr};
+        Side other {j, conn.gid, static_cast<int64_t>(conn.dim), conn.is_upper,
+          j < 0 ? remote_face(conn) : nullptr};
+        const Side& first = own_first ? own : other;
+        const Side& second = own_first ? other : own;
+        // How the first face reads the second (conn.mapping is how this
+        // patch's face reads the neighbor's)
+        const auto mapping = own_first ? conn.mapping
+                                       : inverse_mapping(conn.mapping, ndim_,
+                                           dim, static_cast<int64_t>(conn.dim));
+        auto [second_dim, flip] =
+          cad::tangential_mapping(ndim_, first.dim, second.dim, mapping);
         auto iq = cad::interface_quadrature(
-          *P.block, dim, *Q.block, conn.dim, conn.mapping);
-        cad::check_shared_parametrization(*P.block->get_boundary(dim, is_upper),
-          *Q.block->get_boundary(conn.dim, conn.is_upper), iq);
-        auto fa = P.disc->evaluate_face(dim, is_upper, iq.u_first);
-        auto fb = Q.disc->evaluate_face(conn.dim, conn.is_upper, iq.u_second);
+          tangential_bases(first), tangential_bases(second), second_dim, flip);
+        cad::check_shared_parametrization(
+          *face_of(first), *face_of(second), iq);
+        auto fa = evaluate(first, iq.u_first);
+        auto fb = evaluate(second, iq.u_second);
         if (((fa.normal * fb.normal).sum(1) > 0).any().template item<bool>()) {
           throw utils::runtime_error(ctx("setup"),
             "The normals of a non-conforming interface are not opposite");
         }
-        P.disc->set_face_quadrature(
-          dim, is_upper, iq.u_first, iq.weights, fa.normal);
-        Q.disc->set_face_quadrature(
-          conn.dim, conn.is_upper, iq.u_second, iq.weights, -fa.normal);
         auto pairs = [](const FacePoints& own, const FacePoints& src) {
           const int64_t q = own.R.size(0), na = own.R.size(1),
                         nb = src.R.size(1);
@@ -759,18 +921,81 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
               .contiguous(),
             src.R.contiguous(), src.index.contiguous()};
         };
-        couplings[{i, 2 * dim + (is_upper ? 1 : 0)}] = pairs(fa, fb);
-        couplings[{j, 2 * static_cast<int64_t>(conn.dim) +
-                        (conn.is_upper ? 1 : 0)}] = pairs(fb, fa);
+        if (first.local >= 0) {
+          patches_[first.local].disc->set_face_quadrature(
+            first.dim, first.is_upper, iq.u_first, iq.weights, fa.normal);
+          couplings[{static_cast<size_t>(first.local),
+            2 * first.dim + (first.is_upper ? 1 : 0)}] = pairs(fa, fb);
+        }
+        if (second.local >= 0) {
+          patches_[second.local].disc->set_face_quadrature(
+            second.dim, second.is_upper, iq.u_second, iq.weights, -fa.normal);
+          couplings[{static_cast<size_t>(second.local),
+            2 * second.dim + (second.is_upper ? 1 : 0)}] = pairs(fb, fa);
+        }
       }
     }
   }
 
-  // Face links and interfaces between nodes
+  // Interfaces of the global sweep graph: each one's upwind integrals come
+  // from its first patch's face, on the rank owning that patch, and are
+  // gathered on every rank, in the order (first GID, face)
   std::vector<SweepInterface> interfaces;
-  std::map<std::pair<int64_t, int64_t>, int64_t> owner_face_to_interface;
-  for (size_t i = 0; i < nodes.size(); i++) {
-    auto& P = nodes[i];
+  std::map<std::pair<int64_t, int64_t>, int64_t> first_face_to_interface;
+  {
+    const int64_t row = 4 + 2 * num_directions;
+    std::vector<double> rows;
+    for (const auto& P : patches_) {
+      for (int64_t f = 0; f < 2 * ndim_; f++) {
+        const auto& info = P.block->get_boundary_info(f / 2, f % 2 == 1);
+        if (info.get_type() != physics::BoundaryType::INTERNAL ||
+            info.get_connections().size() != 1 ||
+            P.gid >= info.get_connections()[0].gid)
+          continue;
+        const auto& face = P.disc->faces()[f];
+        auto forward = face.upwind_weights(omega_, true).sum(1).contiguous();
+        auto backward = face.upwind_weights(omega_, false).sum(1).contiguous();
+        rows.push_back(static_cast<double>(P.gid));
+        rows.push_back(static_cast<double>(f));
+        rows.push_back(static_cast<double>(info.get_connections()[0].gid));
+        rows.push_back(config_.face_weight_tol * face.area);
+        rows.insert(rows.end(), forward.template data_ptr<double>(),
+          forward.template data_ptr<double>() + num_directions);
+        rows.insert(rows.end(), backward.template data_ptr<double>(),
+          backward.template data_ptr<double>() + num_directions);
+      }
+    }
+    if (distributed)
+      rows = allgather_rows(comm_, rows, row);
+    const int64_t num_rows = static_cast<int64_t>(rows.size()) / row;
+    std::vector<int64_t> order(num_rows);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+      return std::make_pair(rows[a * row], rows[a * row + 1]) <
+             std::make_pair(rows[b * row], rows[b * row + 1]);
+    });
+    auto opts = torch::TensorOptions().dtype(torch::kFloat64);
+    for (int64_t r : order) {
+      const double* x = rows.data() + r * row;
+      SweepInterface itf;
+      itf.first = static_cast<int64_t>(x[0]);
+      itf.second = static_cast<int64_t>(x[2]);
+      itf.tolerance = x[3];
+      itf.forward_weight =
+        torch::from_blob(const_cast<double*>(x + 4), {num_directions}, opts)
+          .clone();
+      itf.backward_weight = torch::from_blob(
+        const_cast<double*>(x + 4 + num_directions), {num_directions}, opts)
+                              .clone();
+      first_face_to_interface[{itf.first, static_cast<int64_t>(x[1])}] =
+        static_cast<int64_t>(interfaces.size());
+      interfaces.push_back(std::move(itf));
+    }
+  }
+
+  // Face links: neighbors as graph nodes (GIDs) first
+  for (size_t i = 0; i < patches_.size(); i++) {
+    auto& P = patches_[i];
     P.links.resize(2 * ndim_);
     for (int64_t dim = 0; dim < ndim_; dim++) {
       for (bool is_upper : {false, true}) {
@@ -796,16 +1021,24 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
               "face (non-conforming faces are split per neighbor)");
           }
           const auto& conn = conns[0];
-          auto it = gid_to_node.find(conn.gid);
-          if (it == gid_to_node.end()) {
+          if (conn.gid < 0 || conn.gid >= num_nodes) {
             throw utils::runtime_error(
               ctx("setup"), "Neighbor patch " + std::to_string(conn.gid) +
                               " is not in the mesh");
           }
-          link.neighbor = static_cast<int64_t>(it->second);
+          const int64_t j = node_to_local_[conn.gid];
+          link.neighbor = conn.gid;
           link.neighbor_face = 2 * conn.dim + (conn.is_upper ? 1 : 0);
-          link.neighbor_face_dofs =
-            nodes[link.neighbor].disc->faces()[link.neighbor_face].num_dofs();
+          // The neighbor's face grid
+          std::vector<int64_t> nb_shape;
+          if (j >= 0) {
+            nb_shape = patches_[j].disc->faces()[link.neighbor_face].shape;
+          } else {
+            auto sizes = remote_face(conn)->get_ctrlpts_sizes();
+            nb_shape.assign(sizes.begin(), sizes.end() - 1);
+          }
+          link.neighbor_face_dofs = std::accumulate(nb_shape.begin(),
+            nb_shape.end(), int64_t {1}, std::multiplies<int64_t>());
           auto coupling = couplings.find({i, f});
           if (coupling != couplings.end()) {
             link.coupling_q = coupling->second[0];
@@ -815,52 +1048,26 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
             link.coupling_basis = coupling->second[4];
             link.coupling_index = coupling->second[5];
           } else {
-            link.trace_map =
-              build_trace_map(dim, conn, *nodes[link.neighbor].disc)
-                .contiguous();
+            link.trace_map = build_trace_map(dim, conn, nb_shape).contiguous();
+            if (link.trace_map.size(0) != P.disc->faces()[f].num_dofs()) {
+              throw utils::runtime_error(ctx("setup"),
+                "Interface mapping does not land on the neighbor's face "
+                "(non-conforming interface?)");
+            }
           }
           link.has_buffer = true;
           link.is_first = P.gid < conn.gid;
-          if (link.is_first) {
-            const auto& face = P.disc->faces()[f];
-            SweepInterface itf;
-            itf.first = static_cast<int64_t>(i);
-            itf.second = link.neighbor;
-            itf.forward_weight = face.upwind_weights(omega_, true).sum(1);
-            itf.backward_weight = face.upwind_weights(omega_, false).sum(1);
-            itf.tolerance = config_.face_weight_tol * face.area;
-            link.interface = static_cast<int64_t>(interfaces.size());
-            owner_face_to_interface[{static_cast<int64_t>(i), f}] =
-              link.interface;
-            interfaces.push_back(std::move(itf));
-          }
+          link.interface =
+            link.is_first
+              ? first_face_to_interface.at({P.gid, f})
+              : first_face_to_interface.at({conn.gid, link.neighbor_face});
         }
       }
     }
   }
-  for (auto& P : nodes) {
-    for (auto& link : P.links) {
-      if (link.type == physics::BoundaryType::INTERNAL && !link.is_first) {
-        link.interface =
-          owner_face_to_interface.at({link.neighbor, link.neighbor_face});
-      }
-    }
-  }
-  graph_ = SweepGraph::create(
-    static_cast<int64_t>(nodes.size()), std::move(interfaces), num_directions);
+  graph_ = SweepGraph::create(num_nodes, std::move(interfaces), num_directions);
 
-  // Partition, keep this rank's patches and turn links to other ranks'
-  // patches into ghost links
-  node_rank_ = partition(nodes);
-  node_to_local_.assign(nodes.size(), -1);
-  for (size_t node = 0; node < nodes.size(); node++) {
-    if (node_rank_[node] != comm_.rank())
-      continue;
-    node_to_local_[node] = static_cast<int64_t>(patches_.size());
-    gid_to_local_[nodes[node].gid] = patches_.size();
-    patches_.push_back(std::move(nodes[node]));
-  }
-  nodes.clear();
+  // Links to other ranks' patches become ghost links
   for (auto& P : patches_) {
     for (auto& link : P.links) {
       if (link.type != physics::BoundaryType::INTERNAL)
