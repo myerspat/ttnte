@@ -67,6 +67,13 @@ void register_Mesh(py::module_& m, const std::string& typestr)
       "keep conforming faces conforming: spans tied through conforming faces "
       "share their largest ceil(L / h). Refine each coarse block with "
       "Patch.refine_spans(counts[block]).")
+    .def("split_elements", &Mesh::split_elements,
+      "Replace every block by its elements (Patch.split_elements, C order): "
+      "element e of block `gid` gets GID offset[gid] + e and the block's "
+      "fill, source and face boundary information. On a connected mesh the "
+      "elements are connected directly (needs conforming connections, e.g. "
+      "from refine_counts()); on a distributed mesh only this rank's blocks "
+      "are split. Any stage, before assembly.")
     .def("connect", &Mesh::connect, py::arg("tol") = 1e-8)
     .def("cull_blocks", &Mesh::cull_blocks, py::arg("keep_gids"),
       py::arg("gid2rank"),
@@ -94,6 +101,7 @@ void register_Mesh(py::module_& m, const std::string& typestr)
     // Public Getters / Setters
     .def_property("label", &Mesh::get_label, &Mesh::set_label)
     .def_property_readonly("num_blocks", &Mesh::get_num_blocks)
+    .def_property_readonly("global_num_blocks", &Mesh::get_global_num_blocks)
     .def_property_readonly("blocks", &Mesh::get_blocks)
     .def_property_readonly("bbox", &Mesh::get_bbox)
     .def_property_readonly("gid2rank", &Mesh::get_gid2rank);

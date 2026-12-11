@@ -5,6 +5,7 @@
 #include "ttnte/mesh/mesh_block_boundary.hpp"
 #include <ATen/Parallel.h>
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -50,6 +51,11 @@ private:
   /// overwritten by cull_blocks() with the real partition if distribute() is
   /// ever called.
   std::unordered_map<int64_t, int> gid2rank_;
+  /// Elements per direction of every block of the whole mesh, per GID
+  /// (identical on every rank). Set by finalize() and kept up to date by
+  /// refinement, also for blocks on other ranks, so split_elements() can
+  /// number the elements of the whole mesh without communication.
+  std::vector<std::vector<int64_t>> global_shape_;
 
   // States
   bool is_connected_ = false;
@@ -195,8 +201,10 @@ private:
               for (size_t d = 0; d < ndim; d++)
                 if (d != conn.dim)
                   dims.push_back(d);
-              other = std::make_shared<BlockType>(
-                refine(*conn.neighbor_face, conn.gid, dims));
+              // A point (the face of a 1-D block) has nothing to refine
+              other = dims.empty() ? conn.neighbor_face
+                                   : std::make_shared<BlockType>(refine(
+                                       *conn.neighbor_face, conn.gid, dims));
             }
             auto [is_coupled, mapping, mapping_other] =
               get_boundary_mapping(face, other, dim, conn.dim, connect_tol_);
@@ -219,6 +227,33 @@ private:
         }
       }
     }
+  }
+
+  /// @return Elements per direction of every block of the whole mesh, per
+  /// GID: global_shape_ once finalized, else read from the blocks (all on
+  /// this rank, GID = position).
+  std::vector<std::vector<int64_t>> element_shapes() const
+  {
+    if (is_finalized_)
+      return global_shape_;
+    std::vector<std::vector<int64_t>> shapes;
+    shapes.reserve(blocks_.size());
+    for (const auto& bptr : blocks_) {
+      shapes.emplace_back();
+      for (size_t d = 0; d < static_cast<size_t>(bptr->get_ndim()); d++)
+        shapes.back().push_back(bptr->get_numel(d));
+    }
+    return shapes;
+  }
+
+  /// @return The C-order position of element `m` in a grid of `shape`.
+  static int64_t flat_index(
+    const std::vector<int64_t>& shape, const std::vector<int64_t>& m)
+  {
+    int64_t flat = 0;
+    for (size_t d = 0; d < shape.size(); d++)
+      flat = flat * shape[d] + m[d];
+    return flat;
   }
 
   /// @return For the directions `dims` of a block (or of its face, whose
@@ -328,6 +363,10 @@ public:
       // overwrites this with the real partition if/when it's called.
       gid2rank_[i] = my_rank_;
 
+      global_shape_.emplace_back();
+      for (size_t d = 0; d < static_cast<size_t>(bptr->get_ndim()); d++)
+        global_shape_.back().push_back(bptr->get_numel(d));
+
       for (size_t dim = 0; dim < blocks_[0]->get_ndim(); dim++) {
         for (bool is_upper : {false, true}) {
           if (bptr->get_boundary_info(dim, is_upper).get_type() ==
@@ -401,6 +440,9 @@ public:
           return patch.refine(f);
         return patch.elevate_degree(targets).refine(f);
       });
+    for (auto& shape : global_shape_)
+      for (size_t d = 0; d < shape.size(); d++)
+        shape[d] *= factors[d];
   }
 
   /// @brief Refinement of every block with one factor per knot span: block
@@ -426,6 +468,25 @@ public:
       throw utils::runtime_error(*this, error_context("refine_spans"),
         "`counts` must have one entry per block of the whole mesh");
     }
+    // The new element shapes of every block, checked first for those on
+    // other ranks (which this rank does not refine)
+    auto new_shape = global_shape_;
+    for (size_t g = 0; g < new_shape.size(); g++) {
+      if (counts[g].size() != new_shape[g].size()) {
+        throw utils::runtime_error(*this, error_context("refine_spans"),
+          "Every entry of `counts` must have one entry per parametric "
+          "dimension");
+      }
+      for (size_t d = 0; d < new_shape[g].size(); d++) {
+        if (static_cast<int64_t>(counts[g][d].size()) != new_shape[g][d]) {
+          throw utils::runtime_error(*this, error_context("refine_spans"),
+            "counts[" + std::to_string(g) + "][" + std::to_string(d) +
+              "] must have one entry per knot span of the block");
+        }
+        new_shape[g][d] = std::accumulate(
+          counts[g][d].begin(), counts[g][d].end(), int64_t {0});
+      }
+    }
     replace_blocks("refine_spans", [&](const BlockType& patch, int64_t gid,
                                      const std::vector<size_t>& dims) {
       const auto& c = counts[static_cast<size_t>(gid)];
@@ -442,6 +503,7 @@ public:
         return patch.refine_spans(f);
       return patch.elevate_degree(targets).refine_spans(f);
     });
+    global_shape_ = std::move(new_shape);
   }
 
   /// @brief Refinement of every block to a target element size, after
@@ -560,6 +622,199 @@ public:
         for (size_t k = 0; k < counts[a][d].size(); k++)
           counts[a][d][k] = group_max[find(offsets[a][d] + k)];
     return counts;
+  }
+
+  /// @brief Replace every block by its elements (BlockType::split_elements(),
+  /// one block per knot span product in C order, each with a Bernstein
+  /// basis): the fully discontinuous (FDG) mesh of the current one. Element
+  /// e of block `gid` gets GID offset[gid] + e, offset the running element
+  /// count over the GIDs of the whole mesh, and keeps the block's fill and
+  /// fixed source. Faces on the block's boundary keep its boundary
+  /// information (type, albedo, incident source).
+  /// - Before connect(): only the blocks are replaced; connect() then joins
+  ///   the elements.
+  /// - On a connected mesh, every element is connected directly: to the
+  ///   next element of its block across interior faces, and across the
+  ///   block's faces to the neighbor's element on the face (found through
+  ///   the connection's flips and permutation, which the elements inherit).
+  ///   Needs every connection to be conforming (refine_counts() keeps them
+  ///   so), since an element face on a non-conforming interface would meet
+  ///   parts of several of the neighbor's. Works on a distributed mesh too,
+  ///   with only this rank's blocks split: the element counts of the others
+  ///   are kept by the mesh, and their faces (NeighborInfo::neighbor_face)
+  ///   are split here.
+  /// Before anything is assembled or set up on the mesh.
+  void split_elements()
+  {
+    std::lock_guard<std::mutex> lock(mesh_mutex);
+    const std::string func_name = "split_elements";
+
+    // Every block of the whole mesh and its first element's GID
+    for (auto& bptr : blocks_)
+      if (!bptr->is_finalized())
+        bptr->finalize();
+    const auto shapes = element_shapes();
+    std::vector<int64_t> offsets(shapes.size() + 1, 0);
+    for (size_t g = 0; g < shapes.size(); g++) {
+      offsets[g + 1] =
+        offsets[g] + std::accumulate(shapes[g].begin(), shapes[g].end(),
+                       int64_t {1}, std::multiplies<int64_t> {});
+    }
+
+    for (size_t i = 0; i < blocks_.size(); i++) {
+      const auto& bptr = blocks_[i];
+      const int64_t gid =
+        is_finalized_ ? bptr->get_gid() : static_cast<int64_t>(i);
+      for (size_t d = 0; d < static_cast<size_t>(bptr->get_ndim()); d++) {
+        if (bptr->get_numel(d) != shapes[gid][d]) {
+          throw utils::runtime_error(*this, error_context(func_name),
+            "The element counts kept by the mesh do not match block " +
+              std::to_string(gid));
+        }
+      }
+      for (const auto& boundary : bptr->get_boundary_info()) {
+        const auto& source = boundary.get_source();
+        if (source.has_value() &&
+            source->projected_isotropic_source.has_value()) {
+          throw utils::runtime_error(*this, error_context(func_name),
+            "A projected incident source is tied to its face's basis and "
+            "cannot be carried over to the face's elements");
+        }
+        for (const auto& conn : boundary.get_connections()) {
+          if (!conn.conforming) {
+            throw utils::runtime_error(*this, error_context(func_name),
+              "Every connection must be conforming: an element face on a "
+              "non-conforming interface meets parts of several of the "
+              "neighbor's (refine with refine_counts() to keep conforming "
+              "faces conforming)");
+          }
+        }
+      }
+    }
+
+    MeshBlocks new_blocks;
+    new_blocks.reserve(static_cast<size_t>(offsets.back()));
+    for (size_t i = 0; i < blocks_.size(); i++) {
+      const auto& block = blocks_[i];
+      const int64_t gid =
+        is_finalized_ ? block->get_gid() : static_cast<int64_t>(i);
+      const int rank = is_finalized_ ? gid2rank_.at(gid) : my_rank_;
+      const auto& shape = shapes[gid];
+      const auto ndim = static_cast<size_t>(block->get_ndim());
+
+      // The elements of the faces of neighbors on other ranks, per face and
+      // connection (in the neighbor's face order)
+      std::vector<std::vector<std::vector<BlockTypePtr>>> remote_faces(
+        2 * ndim);
+      for (size_t f = 0; f < 2 * ndim; f++) {
+        for (const auto& conn :
+          block->get_boundary_info()[f].get_connections()) {
+          remote_faces[f].emplace_back();
+          if (local_index(conn.gid) >= 0 || !conn.neighbor_face)
+            continue;
+          if (!conn.neighbor_face->is_finalized())
+            conn.neighbor_face->finalize();
+          if (conn.neighbor_face->get_ndim() == 0)
+            remote_faces[f].back().push_back(conn.neighbor_face);
+          else
+            remote_faces[f].back() = conn.neighbor_face->split_elements();
+        }
+      }
+
+      auto elements = block->split_elements();
+      std::vector<int64_t> m(ndim, 0);
+      for (size_t e = 0; e < elements.size(); e++) {
+        // C-order multi-index of element e
+        int64_t rem = static_cast<int64_t>(e);
+        for (size_t d = ndim; d-- > 0;) {
+          m[d] = rem % shape[d];
+          rem /= shape[d];
+        }
+        auto& element = elements[e];
+        for (size_t dim = 0; dim < ndim; dim++) {
+          for (bool is_upper : {false, true}) {
+            const bool on_face =
+              is_upper ? m[dim] == shape[dim] - 1 : m[dim] == 0;
+            if (!on_face) {
+              // The next element of this block, through identical faces
+              if (!is_connected_)
+                continue;
+              auto next = m;
+              next[dim] += is_upper ? 1 : -1;
+              BoundaryMapping mapping;
+              mapping.flip.assign(ndim - 1, false);
+              for (size_t d = 0; d < ndim; d++)
+                mapping.perm.push_back(static_cast<int64_t>(d));
+              element->add_connection(dim, is_upper,
+                {offsets[gid] + flat_index(shape, next),
+                  dim * 2 + static_cast<size_t>(!is_upper), rank, dim,
+                  !is_upper, mapping, true, nullptr});
+              continue;
+            }
+
+            // The block's face: its boundary information, and its
+            // connections to the neighbor's element on the face
+            const size_t f = dim * 2 + static_cast<size_t>(is_upper);
+            const auto& info = block->get_boundary_info()[f];
+            auto& element_info = element->get_boundary_info(dim, is_upper);
+            element_info.set_type(info.get_type());
+            element_info.set_albedo(info.albedo());
+            if (info.get_source().has_value())
+              element_info.set_source(*info.get_source());
+            const auto& conns = info.get_connections();
+            for (size_t c = 0; c < conns.size(); c++) {
+              const auto& conn = conns[c];
+              const auto& other_shape = shapes[conn.gid];
+              std::vector<int64_t> other(ndim);
+              other[conn.dim] = conn.is_upper ? other_shape[conn.dim] - 1 : 0;
+              size_t k = 0;
+              for (size_t da = 0; da < ndim; da++) {
+                if (da == dim)
+                  continue;
+                const auto db = static_cast<size_t>(conn.mapping.perm[da]);
+                other[db] =
+                  conn.mapping.flip[k++] ? other_shape[db] - 1 - m[da] : m[da];
+              }
+              NeighborInfo ninfo = conn;
+              ninfo.gid = offsets[conn.gid] + flat_index(other_shape, other);
+              ninfo.neighbor_face = nullptr;
+              if (!remote_faces[f][c].empty()) {
+                // The element of the neighbor's face, in its face order
+                std::vector<int64_t> face_shape, face_m;
+                for (size_t db = 0; db < ndim; db++) {
+                  if (db == conn.dim)
+                    continue;
+                  face_shape.push_back(other_shape[db]);
+                  face_m.push_back(other[db]);
+                }
+                ninfo.neighbor_face = remote_faces[f][c][static_cast<size_t>(
+                  flat_index(face_shape, face_m))];
+              }
+              element_info.add_connection(ninfo);
+            }
+          }
+        }
+        if (is_finalized_)
+          element->set_gid(offsets[gid] + static_cast<int64_t>(e));
+        new_blocks.push_back(std::move(element));
+      }
+    }
+
+    blocks_ = std::move(new_blocks);
+    global_num_blocks_ = static_cast<size_t>(offsets.back());
+    if (is_finalized_) {
+      GIDtoIdx index_map;
+      for (size_t i = 0; i < blocks_.size(); i++)
+        index_map[blocks_[i]->get_gid()] = i;
+      index_map_ = std::move(index_map);
+      std::unordered_map<int64_t, int> gid2rank;
+      for (size_t g = 0; g < shapes.size(); g++)
+        for (int64_t e = offsets[g]; e < offsets[g + 1]; e++)
+          gid2rank[e] = gid2rank_.at(static_cast<int64_t>(g));
+      gid2rank_ = std::move(gid2rank);
+      global_shape_.assign(global_num_blocks_,
+        std::vector<int64_t>(shapes.empty() ? 0 : shapes.front().size(), 1));
+    }
   }
 
   /// @brief Connect the mesh blocks to each other. We build an undirected graph

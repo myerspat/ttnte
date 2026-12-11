@@ -395,6 +395,14 @@ def _trapezoids(device, dtype):
     return [Patch.from_igakit(n, device=device, dtype=dtype) for n in (a, b)]
 
 
+def _lines(device, dtype):
+    """Three 1-D blocks on x in [0, 1], [1, 1.5], [1.5, 4] (their faces are points)."""
+    return [
+        Patch.from_igakit(cad.line((a, 0, 0), (b, 0, 0)), device=device, dtype=dtype)
+        for a, b in [(0, 1), (1, 1.5), (1.5, 4)]
+    ]
+
+
 def _refine_and_connect(patches, factors, dtype):
     """A fresh mesh of the patches refined by refine_spans(factors[i]), connected."""
     mesh = IGAMesh(mpi_context)
@@ -586,7 +594,9 @@ def _connect_finalize(patches, dtype):
 
 
 @pytest.mark.parametrize("device, dtype", test_params)
-@pytest.mark.parametrize("case", ["fuel_gap_clad", "trapezoids", "nonconforming_rings"])
+@pytest.mark.parametrize(
+    "case", ["fuel_gap_clad", "trapezoids", "nonconforming_rings", "lines"]
+)
 @pytest.mark.parametrize("keep_every", [2, 3])
 def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
     """A rank's part of a coarse mesh refined after culling (counts taken before)
@@ -597,8 +607,10 @@ def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
         "fuel_gap_clad": _fuel_gap_clad,
         "trapezoids": _trapezoids,
         "nonconforming_rings": _nonconforming_rings,
+        "lines": _lines,
     }[case]
-    h, degrees = 0.3, [2, 2]
+    h = 0.3
+    degrees = [2] * make(device, dtype)[0].ndim
 
     full = _connect_finalize(make(device, dtype), dtype)
     counts = full.refine_counts(h)
@@ -614,7 +626,7 @@ def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
     remote = [
         c
         for b in part.blocks
-        for d in range(2)
+        for d in range(b.ndim)
         for up in (False, True)
         for c in b.get_boundary_info(d, up).connections
         if c.mpi_rank == 1
@@ -628,7 +640,7 @@ def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
     for block in part.blocks:
         ref = full.blocks[block.gid]
         _assert_same_geometry(block, ref)
-        for d in range(2):
+        for d in range(block.ndim):
             for up in (False, True):
                 info, ref_info = (
                     block.get_boundary_info(d, up),
@@ -653,3 +665,160 @@ def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
                         _assert_same_geometry(x.neighbor_face, face)
                     elif not x.conforming:
                         _assert_same_geometry(x.neighbor_face, y.neighbor_face)
+
+
+# =============================================================================
+# Element splitting of a mesh (IGAMesh.split_elements)
+def _split_reference(blocks, dtype, finalize):
+    """A fresh mesh of every block's elements (Patch.split_elements), connected, with
+    the reflective face of block 0 set on its elements."""
+    mesh = IGAMesh(mpi_context)
+    shape0 = [blocks[0].get_numel(d) for d in range(blocks[0].ndim)]
+    for block in blocks:
+        for element in block.split_elements():
+            mesh.add_block(element)
+    mesh.connect(tol=_connect_tol(dtype))
+    for e in range(int(np.prod(shape0[1:]))):  # block 0's elements at u = 0
+        mesh.blocks[e].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+        mesh.blocks[e].set_boundary_albedo(0, False, 0.5)
+    if finalize:
+        mesh.finalize()
+    return mesh
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("case", ["fuel_gap_clad", "trapezoids", "two_rings"])
+@pytest.mark.parametrize("finalize", [False, True])
+def test_mesh_split_elements_matches_fresh_connect(device, dtype, case, finalize):
+    """Splitting a connected, conformingly refined mesh into its elements gives the mesh
+    that connecting every block's elements gives: same elements in order (and GIDs),
+    connections, mappings and boundary conditions set on the coarse mesh."""
+    make = {
+        "fuel_gap_clad": _fuel_gap_clad,
+        "trapezoids": _trapezoids,
+        "two_rings": _plain_two_rings,
+    }[case]
+    h, degrees = 0.3, [2, 2]
+
+    mesh = IGAMesh(mpi_context)
+    for patch in make(device, dtype):
+        mesh.add_block(patch)
+    mesh.connect(tol=_connect_tol(dtype))
+    mesh.blocks[0].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+    mesh.blocks[0].set_boundary_albedo(0, False, 0.5)
+    mesh.refine_spans(mesh.refine_counts(h), degrees)
+    refined = list(mesh.blocks)
+    if finalize:
+        mesh.finalize()
+    mesh.split_elements()
+
+    fresh = _split_reference(refined, dtype, finalize)
+    assert len(mesh.blocks) == len(fresh.blocks)
+    assert mesh.global_num_blocks == len(fresh.blocks)
+    for a, b in zip(mesh.blocks, fresh.blocks):
+        _assert_same_geometry(a, b)
+        assert a.fill_id == b.fill_id
+    assert _faces(mesh) == _faces(fresh)
+    assert all(c.conforming and c.neighbor_face is None for c in _connections(mesh))
+    if finalize:
+        assert [b.gid for b in mesh.blocks] == list(range(len(fresh.blocks)))
+        assert mesh.gid2rank == fresh.gid2rank
+    else:
+        mesh.finalize()
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_mesh_split_elements_unconnected_and_checks(device, dtype):
+    """Before connect() the blocks are just replaced by their elements (connect() joins
+    them); a non-conforming connection throws."""
+    patches = _fuel_gap_clad(device, dtype)
+    mesh = IGAMesh(mpi_context)
+    for patch in patches:
+        mesh.add_block(patch.refine([2, 3]))
+    mesh.split_elements()
+    expected = [e for p in patches for e in p.refine([2, 3]).split_elements()]
+    assert len(mesh.blocks) == len(expected) == 6 * 6
+    for a, b in zip(mesh.blocks, expected):
+        _assert_same_geometry(a, b)
+    mesh.connect(tol=_connect_tol(dtype))
+
+    mesh = IGAMesh(mpi_context)
+    for patch in _nonconforming_rings(device, dtype):
+        mesh.add_block(patch)
+    mesh.connect(tol=_connect_tol(dtype))
+    with pytest.raises(RuntimeError, match="must be conforming"):
+        mesh.split_elements()
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("case", ["fuel_gap_clad", "trapezoids", "lines"])
+@pytest.mark.parametrize("keep_every", [2, 3])
+def test_mesh_split_after_cull_matches_full(device, dtype, case, keep_every):
+    """A rank's part of a coarse mesh refined and split after culling equals that
+    part of the whole mesh refined and split: elements, GIDs (numbered over the whole
+    mesh), gid2rank, faces and every connection, including the faces of the elements
+    on other ranks, split here from the refined faces of their blocks."""
+    make = {
+        "fuel_gap_clad": _fuel_gap_clad,
+        "trapezoids": _trapezoids,
+        "lines": _lines,
+    }[case]
+    h = 0.3
+    degrees = [2] * make(device, dtype)[0].ndim
+
+    full = _connect_finalize(make(device, dtype), dtype)
+    counts = full.refine_counts(h)
+    full.refine_spans(counts, degrees)
+    full.split_elements()
+
+    part = _connect_finalize(make(device, dtype), dtype)
+    num = len(part.blocks)
+    gid2rank = {g: 0 if g % keep_every == 0 else 1 for g in range(num)}
+    keep = [g for g in range(num) if gid2rank[g] == 0]
+    part.cull_blocks(torch.tensor(keep, dtype=torch.int64), gid2rank)
+    part.refine_spans(counts, degrees)
+    part.split_elements()
+
+    # Every element's owner is its block's
+    sizes = [int(np.prod([sum(c) for c in cs])) for cs in counts]
+    offsets = np.concatenate([[0], np.cumsum(sizes)])
+    owner = {
+        e: gid2rank[g] for g in range(num) for e in range(offsets[g], offsets[g + 1])
+    }
+    assert part.gid2rank == owner
+    assert part.global_num_blocks == len(full.blocks)
+    assert [b.gid for b in part.blocks] == [e for e in owner if owner[e] == 0]
+
+    remote = 0
+    for block in part.blocks:
+        ref = full.blocks[block.gid]
+        _assert_same_geometry(block, ref)
+        for d in range(block.ndim):
+            for up in (False, True):
+                info, ref_info = (
+                    block.get_boundary_info(d, up),
+                    ref.get_boundary_info(d, up),
+                )
+                assert info.type == ref_info.type
+                assert block.get_boundary_albedo(d, up) == ref.get_boundary_albedo(
+                    d, up
+                )
+                ca, cb = info.connections, ref_info.connections
+                assert len(ca) == len(cb)
+                for x, y in zip(ca, cb):
+                    assert (x.gid, x.fid, x.dim, x.is_upper, x.conforming) == (
+                        y.gid,
+                        y.fid,
+                        y.dim,
+                        y.is_upper,
+                        y.conforming,
+                    )
+                    assert repr(x.mapping) == repr(y.mapping)
+                    assert x.mpi_rank == owner[x.gid]
+                    if x.mpi_rank == 1:
+                        remote += 1
+                        face = full.blocks[x.gid].get_boundary(x.dim, x.is_upper)
+                        _assert_same_geometry(x.neighbor_face, face)
+                    else:
+                        assert x.neighbor_face is None
+    assert remote > 0
