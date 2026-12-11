@@ -54,7 +54,8 @@ private:
   DDStrategy::Ptr strategy_;
   /// DAG for the solver.
   task::TaskGraph dag_;
-  /// GPU device.
+  /// Device the local systems live on: this rank's GPU if the strategy's
+  /// config asks for one (use_gpu), else the CPU.
   const torch::Device device_;
 
   /// The world communicator.
@@ -87,7 +88,10 @@ private:
   DDSolver(Mesh::Ptr mesh, DDStrategy::Ptr strategy,
     std::optional<std::string> label = std::nullopt)
     : mesh_(std::move(mesh)), strategy_(std::move(strategy)),
-      device_(parallel::ParallelContext::instance().device()),
+      // Initialized after strategy_ (declared before device_)
+      device_(strategy_->get_config().use_gpu && torch::cuda::is_available()
+                ? parallel::ParallelContext::instance().device()
+                : torch::Device(torch::kCPU)),
       world_comm_(parallel::Communicator::world()),
       boundary_comms_(world_comm_, 2 * mesh_->get_ndim()),
       scheduler_(strategy_->get_config().num_threads),
