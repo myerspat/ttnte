@@ -111,6 +111,13 @@ void register_Patch(py::module_& m)
         "parametric pieces along each direction d (igakit's "
         "cad.refine(nrb, factor) at unchanged degree). Keeps the fill and "
         "fixed source.")
+      .def("refine_spans",
+        py::overload_cast<const std::vector<std::vector<int64_t>>&>(
+          &Patch::refine_spans, py::const_),
+        py::arg("factors"),
+        "h-refinement with one factor per knot span: factors[d][i] equal "
+        "parametric pieces of the i-th span along direction d (igakit's "
+        "cad.refine with an array factor). Keeps the fill and fixed source.")
       .def("elevate_degree", &Patch::elevate_degree, py::arg("degrees"),
         "Degree elevation to the given degree per parametric direction "
         "(NURBS Book A5.9); the continuity across existing knots is kept. "
@@ -124,6 +131,10 @@ void register_Patch(py::module_& m)
         },
         "Physical length of every knot span along each parametric direction "
         "(the longest boundary edge along it).")
+      .def("size_factors", &Patch::size_factors, py::arg("h"),
+        "Pieces per knot span for a target element size: ceil(L / h), at "
+        "least one, L from span_lengths() (the factors refine_to_size() "
+        "uses, for refine_spans()).")
       .def("refine_to_size", &Patch::refine_to_size, py::arg("h"),
         py::arg("degrees") = std::vector<int64_t> {},
         "Split every knot span into ceil(L / h) equal parametric pieces, L "

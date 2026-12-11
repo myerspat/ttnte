@@ -292,6 +292,95 @@ public:
       [&](const BlockType& block) { return block.refine_to_size(h, degrees); });
   }
 
+  /// @brief Pieces per knot span for a target element size that keep the
+  /// connected (coarse) mesh's conforming faces conforming. Spans tied by a
+  /// conforming face (through its flips and permutation) form one group, and
+  /// every span of a group gets the group's largest BlockType::size_factors()
+  /// count, so elements still average at most h along every span. Faces
+  /// that are already non-conforming tie nothing. The counts depend only on
+  /// the coarse geometry, so every rank holding the coarse mesh gets the
+  /// same ones. Degree elevation keeps the distinct knots, so they hold at
+  /// any degree.
+  /// @param h Target element size (physical units, > 0).
+  /// @return Per block (in insertion order, the GIDs finalize() assigns),
+  /// per direction, one factor per knot span (BlockType::refine_spans()).
+  std::vector<std::vector<std::vector<int64_t>>> refine_counts(double h)
+  {
+    std::lock_guard<std::mutex> lock(mesh_mutex);
+    is_connected_or_error("refine_counts");
+    // Before finalize() a connection's GID is its neighbor's index in
+    // blocks_ (connect()); distribution later renumbers the local blocks
+    is_not_finalized_or_error("refine_counts");
+
+    // Every block's own counts, and a union-find over all its spans
+    std::vector<std::vector<std::vector<int64_t>>> counts;
+    std::vector<std::vector<int64_t>> offsets;
+    int64_t num_spans = 0;
+    for (const auto& bptr : blocks_) {
+      counts.push_back(bptr->size_factors(h));
+      offsets.emplace_back();
+      for (const auto& spans : counts.back()) {
+        offsets.back().push_back(num_spans);
+        num_spans += static_cast<int64_t>(spans.size());
+      }
+    }
+    std::vector<int64_t> parent(num_spans);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find = [&parent](int64_t x) {
+      while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+
+    // Tie the spans of every conforming face to the neighbor's: tangential
+    // direction i of the face (the block's directions but the face's own, in
+    // order) is the neighbor's direction perm[d], reversed if flip[i]
+    for (size_t a = 0; a < blocks_.size(); a++) {
+      const auto& block = blocks_[a];
+      const int64_t ndim = static_cast<int64_t>(block->get_ndim());
+      for (int64_t dim = 0; dim < ndim; dim++) {
+        for (bool is_upper : {false, true}) {
+          const auto& info = block->get_boundary_info(dim, is_upper);
+          for (const auto& conn : info.get_connections()) {
+            if (!conn.conforming)
+              continue;
+            const auto b = static_cast<size_t>(conn.gid);
+            int64_t i = 0;
+            for (int64_t da = 0; da < ndim; da++) {
+              if (da == dim)
+                continue;
+              const int64_t db = conn.mapping.perm[da];
+              const bool flip = conn.mapping.flip[i++];
+              const auto n = static_cast<int64_t>(counts[a][da].size());
+              if (static_cast<int64_t>(counts[b][db].size()) != n)
+                continue;
+              for (int64_t k = 0; k < n; k++) {
+                const int64_t kb = flip ? n - 1 - k : k;
+                parent[find(offsets[a][da] + k)] = find(offsets[b][db] + kb);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Each group's largest count, given to all its spans
+    std::vector<int64_t> group_max(num_spans, 1);
+    for (size_t a = 0; a < counts.size(); a++)
+      for (size_t d = 0; d < counts[a].size(); d++)
+        for (size_t k = 0; k < counts[a][d].size(); k++) {
+          auto& m = group_max[find(offsets[a][d] + k)];
+          m = std::max(m, counts[a][d][k]);
+        }
+    for (size_t a = 0; a < counts.size(); a++)
+      for (size_t d = 0; d < counts[a].size(); d++)
+        for (size_t k = 0; k < counts[a][d].size(); k++)
+          counts[a][d][k] = group_max[find(offsets[a][d] + k)];
+    return counts;
+  }
+
   /// @brief Connect the mesh blocks to each other. We build an undirected graph
   /// of boundaries each pointing to their neighboring MeshBlock. Note this
   /// assumes no hanging nodes at the coarsest level (assumed to be what is

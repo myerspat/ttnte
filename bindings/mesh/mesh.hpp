@@ -49,6 +49,12 @@ void register_Mesh(py::module_& m, const std::string& typestr)
       "(each knot span split into ceil(L / h) pieces, L its longest edge), "
       "after elevating to at least `degrees`. Neighbors may become "
       "non-conforming, which connect() handles.")
+    .def("refine_counts", &Mesh::refine_counts, py::arg("h"),
+      "After connect(), before finalize(): pieces per knot span, per block "
+      "(insertion order) and direction, for elements of about size `h` that "
+      "keep conforming faces conforming: spans tied through conforming faces "
+      "share their largest ceil(L / h). Refine each coarse block with "
+      "Patch.refine_spans(counts[block]).")
     .def("connect", &Mesh::connect, py::arg("tol") = 1e-8)
     .def_static("get_boundary_mapping", &Mesh::get_boundary_mapping,
       py::arg("face_a"), py::arg("face_b"), py::arg("dim_a"), py::arg("dim_b"),

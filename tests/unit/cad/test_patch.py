@@ -1073,6 +1073,41 @@ def test_patch_refine_to_size_per_span(device, dtype):
 
 
 @pytest.mark.parametrize("device, dtype", test_params)
+def test_patch_refine_spans_and_size_factors(device, dtype):
+    """refine_spans() takes one factor per knot span (igakit's per-span factor arrays);
+    size_factors() are refine_to_size()'s, so the two compose to it."""
+    from igakit import cad
+
+    nrb = cad.line((0, 0), (10, 0)).elevate(0, 1).refine(0, [0.1, 0.5])  # 1, 4, 5
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    expected = Patch.from_igakit(
+        cad.refine(nrb, factor=[np.array([3, 1, 2])]), device=device, dtype=dtype
+    )
+    _assert_same_patch(patch.refine_spans([[3, 1, 2]]), expected, 1)
+
+    assert patch.size_factors(2.0) == [[1, 2, 3]]
+    _assert_same_patch(
+        patch.refine_spans(patch.size_factors(2.0)), patch.refine_to_size(2.0), 1
+    )
+    # Multiple directions, with the uniform refine() as the special case
+    nrb = _igakit_shapes()["quarter_annulus"]
+    patch = Patch.from_igakit(nrb, device=device, dtype=dtype)
+    _assert_same_patch(patch.refine_spans([[3], [2]]), patch.refine([3, 2]), 2)
+    _assert_same_patch(
+        patch.refine_spans(patch.size_factors(0.7)), patch.refine_to_size(0.7), 2
+    )
+
+    with pytest.raises(RuntimeError, match="one entry per parametric dimension"):
+        patch.refine_spans([[2]])
+    with pytest.raises(RuntimeError, match="one factor per knot span"):
+        patch.refine_spans([[2, 2], [2]])
+    with pytest.raises(RuntimeError, match="at least one"):
+        patch.refine_spans([[2], [0]])
+    with pytest.raises(RuntimeError, match="must be positive"):
+        patch.size_factors(0.0)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
 def test_patch_refine_to_size_never_lowers_degree(device, dtype):
     """Degrees are least degrees, as igakit's cad.refine: a quadratic arc asked for
     degree 1 stays quadratic, the linear directions are kept."""

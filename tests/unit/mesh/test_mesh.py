@@ -342,3 +342,124 @@ def test_mesh_refine_checks(device, dtype):
     )
     with pytest.raises(RuntimeError, match="projected incident source"):
         mesh.refine_to_size(0.5)
+
+
+# =============================================================================
+# Conforming refinement counts (IGAMesh.refine_counts)
+def _connections(mesh):
+    return [
+        c
+        for b in mesh.blocks
+        for d in range(b.ndim)
+        for up in (False, True)
+        for c in b.get_boundary_info(d, up).connections
+    ]
+
+
+def _connect_tol(dtype):
+    # connect()'s default tolerance (1e-8) is below float32 round-off
+    return 1e-5 if dtype == torch.float32 else 1e-8
+
+
+def _fuel_gap_clad(device, dtype):
+    """Fuel, a thin gap and cladding (r in [0.2, 0.4096], [0.4096, 0.418], [0.418,
+    0.475]), each in two angular sections: at h = 0.325 the fuel's outer arc
+    (0.3217) takes one piece, the gap's (0.3283) two."""
+    radii = [0.2, 0.4096, 0.418, 0.475]
+    sections = [(0.0, np.pi / 4), (np.pi / 4, np.pi / 2)]
+    patches = []
+    for a0, a1 in sections:
+        for r0, r1 in zip(radii[:-1], radii[1:]):
+            nrb = cad.ruled(
+                cad.circle(radius=r0, angle=(a0, a1)),
+                cad.circle(radius=r1, angle=(a0, a1)),
+            )
+            patches.append(Patch.from_igakit(nrb, device=device, dtype=dtype))
+    return patches
+
+
+def _trapezoids(device, dtype):
+    """Two trapezoids sharing x = 1, y in [0, 1], with a knot at y = 0.3 on both.
+
+    A: (u, v) along (x, y); its far edge (x = 0) is twice as long. B: (s, t) along
+    (-y, x), so the shared face is permuted and flipped; its far edge (x = 2) is
+    shorter. At h = 0.25 A's spans along y want (3, 6) pieces, B's (from y = 1)
+    (3, 2).
+    """
+    a = cad.bilinear(
+        np.array([[[0, -0.5, 0], [0, 1.5, 0]], [[1, 0, 0], [1, 1, 0]]], dtype=float)
+    )
+    a.refine(1, [0.3])
+    b = cad.bilinear(
+        np.array([[[1, 1, 0], [2, 0.8, 0]], [[1, 0, 0], [2, 0.2, 0]]], dtype=float)
+    )
+    b.refine(0, [0.7])
+    return [Patch.from_igakit(n, device=device, dtype=dtype) for n in (a, b)]
+
+
+def _refine_and_connect(patches, factors, dtype):
+    """A fresh mesh of the patches refined by refine_spans(factors[i]), connected."""
+    mesh = IGAMesh(mpi_context)
+    for patch, f in zip(patches, factors):
+        mesh.add_block(patch.refine_spans(f))
+    mesh.connect(tol=_connect_tol(dtype))
+    return mesh
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize(
+    "case, h, expected",
+    [
+        # Angular counts from the gap/cladding arcs (2) for every ring; radial 1
+        ("fuel_gap_clad", 0.325, [[[2], [1]]] * 6),
+        # B's spans along s run from y = 1: tied to A's in reverse, through the
+        # permutation (A's v is B's s); along x the slanted edges (1.118 and
+        # 1.020) take 5 pieces each
+        ("trapezoids", 0.25, [[[5], [3, 6]], [[6, 3], [5]]]),
+    ],
+)
+def test_mesh_refine_counts_keep_faces_conforming(device, dtype, case, h, expected):
+    """Each patch refined to its own size_factors() leaves non-conforming faces;
+    refine_counts() ties the spans across the coarse conforming faces (through their
+    flips and permutations), so the refined mesh stays conforming."""
+    make = {"fuel_gap_clad": _fuel_gap_clad, "trapezoids": _trapezoids}[case]
+    patches = make(device, dtype)
+
+    own = _refine_and_connect(patches, [p.size_factors(h) for p in patches], dtype)
+    assert any(not c.conforming for c in _connections(own))
+
+    coarse = IGAMesh(mpi_context)
+    for patch in make(device, dtype):
+        coarse.add_block(patch)
+    coarse.connect(tol=_connect_tol(dtype))
+    assert all(c.conforming for c in _connections(coarse))
+    counts = coarse.refine_counts(h)
+    assert counts == expected
+
+    # Never fewer pieces than a patch's own size rule
+    for patch, c in zip(patches, counts):
+        for own_d, c_d in zip(patch.size_factors(h), c):
+            assert all(x >= y for x, y in zip(c_d, own_d))
+
+    fine = _refine_and_connect(patches, counts, dtype)
+    conns = _connections(fine)
+    assert len(conns) == len(_connections(coarse))
+    assert all(c.conforming for c in conns)
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_mesh_refine_counts_isolated_and_checks(device, dtype):
+    """Unconnected patches keep their own size_factors(); refine_counts() needs a
+    connected, unfinalized mesh."""
+    _, patches, _ = _two_rings(device, dtype)
+    mesh = IGAMesh(mpi_context)
+    mesh.add_block(patches[0])
+    with pytest.raises(RuntimeError, match="must be connected"):
+        mesh.refine_counts(0.9)
+    mesh.connect()
+    assert mesh.refine_counts(0.9) == [patches[0].size_factors(0.9)]
+    with pytest.raises(RuntimeError, match="must be positive"):
+        mesh.refine_counts(0.0)
+    mesh.finalize()
+    with pytest.raises(RuntimeError, match="already been"):
+        mesh.refine_counts(0.9)

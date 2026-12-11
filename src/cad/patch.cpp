@@ -1093,12 +1093,23 @@ Patch Patch::refine(const std::vector<int64_t>& factors) const
   return refine_spans(per_span, "refine");
 }
 
+Patch Patch::refine_spans(
+  const std::vector<std::vector<int64_t>>& factors) const
+{
+  is_finalized_or_error("refine_spans");
+  return refine_spans(factors, "refine_spans");
+}
+
 Patch Patch::refine_spans(const std::vector<std::vector<int64_t>>& factors,
   const std::string& func_name) const
 {
   // Knots u_i + k (u_{i+1} - u_i) / f_i, k = 1, ..., f_i - 1, in every span
   // (u_i, u_{i+1}) between distinct knots, as igakit computes them
   const int64_t ndim = get_ndim();
+  if (static_cast<int64_t>(factors.size()) != ndim) {
+    throw utils::runtime_error(*this, error_context(func_name),
+      "`factors` must have one entry per parametric dimension");
+  }
   c10::SmallVector<torch::Tensor, 3> new_knots;
   for (int64_t d = 0; d < ndim; d++) {
     const auto unique =
@@ -1179,12 +1190,12 @@ c10::SmallVector<torch::Tensor, 3> Patch::span_lengths() const
   return lengths;
 }
 
-Patch Patch::refine_to_size(double h, const std::vector<int64_t>& degrees) const
+std::vector<std::vector<int64_t>> Patch::size_factors(double h) const
 {
-  is_finalized_or_error("refine_to_size");
+  is_finalized_or_error("size_factors");
   if (!(h > 0)) {
     throw utils::runtime_error(
-      *this, error_context("refine_to_size"), "`h` must be positive");
+      *this, error_context("size_factors"), "`h` must be positive");
   }
 
   // Pieces per span: its longest edge over h, rounded up (the 1e-9 keeps an
@@ -1199,13 +1210,24 @@ Patch Patch::refine_to_size(double h, const std::vector<int64_t>& degrees) const
         1, static_cast<int64_t>(std::ceil(l[i] / h - SIZE_ROUNDING))));
     }
   }
+  return factors;
+}
+
+Patch Patch::refine_to_size(double h, const std::vector<int64_t>& degrees) const
+{
+  is_finalized_or_error("refine_to_size");
+  if (!(h > 0)) {
+    throw utils::runtime_error(
+      *this, error_context("refine_to_size"), "`h` must be positive");
+  }
+  const auto factors = size_factors(h);
 
   // Elevation first, as igakit's cad.refine, which also never lowers a
   // degree (a NURBS arc stays quadratic at degree 1). Elevation keeps the
   // distinct knots, so the spans, and the factors' order, are unchanged
   if (degrees.empty())
     return refine_spans(factors, "refine_to_size");
-  if (degrees.size() != lengths.size()) {
+  if (degrees.size() != factors.size()) {
     throw utils::runtime_error(*this, error_context("refine_to_size"),
       "`degrees` must be empty or have one entry per parametric dimension");
   }

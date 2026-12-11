@@ -87,8 +87,7 @@ private:
     return std::string("ttnte::cad::Patch::") + func_name;
   }
 
-  /// @brief refine() with one factor per knot span: factors[d][i] equal
-  /// parametric pieces of the i-th span between distinct knots along d.
+  /// @brief refine_spans(), naming the public method in error messages.
   /// @param func_name The public method, for error messages.
   Patch refine_spans(const std::vector<std::vector<int64_t>>& factors,
     const std::string& func_name) const;
@@ -244,6 +243,18 @@ public:
   /// is attached.
   Patch refine(const std::vector<int64_t>& factors) const;
 
+  /// @brief h-refinement with one factor per knot span: the i-th span
+  /// between distinct knots along direction d is split into factors[d][i]
+  /// equal parametric pieces, as refine() (igakit's cad.refine with an array
+  /// factor). With size_factors() this is refine_to_size(); with
+  /// Mesh::refine_counts() it keeps neighbors' shared faces conforming.
+  /// @param factors Per direction, one factor >= 1 per knot span.
+  /// @return The refined patch, keeping the fill and fixed source.
+  /// @throws ttnte::utils::runtime_error If a direction has the wrong number
+  /// of factors or a factor is below one, or (as knot_insert()) a projected
+  /// fixed source is attached.
+  Patch refine_spans(const std::vector<std::vector<int64_t>>& factors) const;
+
   /// @brief Degree elevation (p-refinement) to the given degrees, by The
   /// NURBS Book's Algorithm A5.9 on the homogeneous control points: every
   /// distinct knot's multiplicity grows with the degree, so the continuity
@@ -266,6 +277,15 @@ public:
   /// @return One tensor per direction of its spans' lengths, in the
   /// patch's dtype and device.
   c10::SmallVector<torch::Tensor, 3> span_lengths() const;
+
+  /// @brief Pieces per knot span for a target element size: ceil(L / h -
+  /// SIZE_ROUNDING), at least one, L the span's length from span_lengths().
+  /// Degree elevation keeps the distinct knots, so these also hold for the
+  /// patch elevated to any degree.
+  /// @param h Target element size (physical units, > 0).
+  /// @return Per direction, one factor per knot span (refine_spans()).
+  /// @throws ttnte::utils::runtime_error If h is not positive.
+  std::vector<std::vector<int64_t>> size_factors(double h) const;
 
   /// @brief Refinement to a target element size: every knot span is split
   /// into ceil(L / h) equal parametric pieces (at least one), L its length
