@@ -39,16 +39,26 @@ void register_Mesh(py::module_& m, const std::string& typestr)
     .def("add_block", &Mesh::add_block, py::arg("new_block"))
     .def("refine", &Mesh::refine, py::arg("factors"),
       py::arg("degrees") = std::vector<int64_t> {},
-      "Before connect(): elevate every block to at least `degrees` (if "
+      "Before finalize(): elevate every block to at least `degrees` (if "
       "given) and split each knot span into factors[d] equal parametric "
       "pieces (igakit's cad.refine(nrb, factor, degree)). Blocks keep their "
-      "order, fill, sources and boundary conditions.")
+      "order, fill, sources and boundary conditions; on a connected mesh the "
+      "connections are re-matched to the refined faces.")
+    .def("refine_spans", &Mesh::refine_spans, py::arg("counts"),
+      py::arg("degrees") = std::vector<int64_t> {},
+      "Before finalize(): elevate every block to at least `degrees` (if "
+      "given) and split the k-th knot span of block i along direction d "
+      "into counts[i][d][k] pieces (Patch.refine_spans). With "
+      "refine_counts() on a connected mesh, conforming faces stay "
+      "conforming; the connections are re-matched to the refined faces.")
     .def("refine_to_size", &Mesh::refine_to_size, py::arg("h"),
       py::arg("degrees") = std::vector<int64_t> {},
-      "Before connect(): refine every block to elements of about size `h` "
-      "(each knot span split into ceil(L / h) pieces, L its longest edge), "
-      "after elevating to at least `degrees`. Neighbors may become "
-      "non-conforming, which connect() handles.")
+      "Refine every block to elements of about size `h` (each knot span "
+      "split into ceil(L / h) pieces, L its longest edge), after elevating "
+      "to at least `degrees`. Before connect(): each block on its own, so "
+      "neighbors may become non-conforming. After connect(), before "
+      "finalize(): refine_spans(refine_counts(h)), keeping conforming faces "
+      "conforming.")
     .def("refine_counts", &Mesh::refine_counts, py::arg("h"),
       "After connect(), before finalize(): pieces per knot span, per block "
       "(insertion order) and direction, for elements of about size `h` that "

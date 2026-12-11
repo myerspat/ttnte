@@ -315,14 +315,16 @@ def test_mesh_refine_blocks(device, dtype, method):
     assert len(conns) == 2
     assert all(c.conforming == (method == "refine") for c in conns)
 
-    # Refinement is only allowed before connect()
-    with pytest.raises(RuntimeError, match="already been connected"):
-        mesh.refine([2, 2])
-    with pytest.raises(RuntimeError, match="already been connected"):
-        mesh.refine_to_size(0.5)
+    # Refinement is allowed until finalize() (after connect() it re-matches the
+    # connections: test_mesh_refine_connected_matches_fresh_connect)
     mesh.finalize()
-    with pytest.raises(RuntimeError, match="already been"):
-        mesh.refine_to_size(0.5)
+    for refine in (
+        lambda: mesh.refine([2, 2]),
+        lambda: mesh.refine_to_size(0.5),
+        lambda: mesh.refine_spans([[[1], [1]]] * 2),
+    ):
+        with pytest.raises(RuntimeError, match="already been"):
+            refine()
 
 
 @pytest.mark.parametrize("device, dtype", test_params)
@@ -463,3 +465,113 @@ def test_mesh_refine_counts_isolated_and_checks(device, dtype):
     mesh.finalize()
     with pytest.raises(RuntimeError, match="already been"):
         mesh.refine_counts(0.9)
+
+
+def _nonconforming_rings(device, dtype):
+    """The two rings already non-conforming: 2 and 3 angular spans."""
+    _, patches, _ = _two_rings(device, dtype)
+    return [patches[0].refine([2, 1]), patches[1].refine([3, 1])]
+
+
+def _plain_two_rings(device, dtype):
+    """The two rings without _two_rings()'s face conditions (Patch refinement, which the
+    fresh mesh is built with, does not carry face conditions)."""
+    surfaces, _, _ = _two_rings(device, dtype)
+    return [Patch.from_igakit(nrb, device=device, dtype=dtype) for nrb in surfaces]
+
+
+def _faces(mesh):
+    """Every face's type, albedo and connections, comparable across meshes."""
+    out = []
+    for b in mesh.blocks:
+        for d in range(b.ndim):
+            for up in (False, True):
+                info = b.get_boundary_info(d, up)
+                conns = [
+                    (c.gid, c.fid, c.dim, c.is_upper, c.conforming, repr(c.mapping))
+                    for c in info.connections
+                ]
+                out.append((info.type, b.get_boundary_albedo(d, up), conns))
+    return out
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize(
+    "case", ["fuel_gap_clad", "trapezoids", "two_rings", "nonconforming_rings"]
+)
+@pytest.mark.parametrize("method", ["refine_to_size", "refine_spans", "refine"])
+def test_mesh_refine_connected_matches_fresh_connect(device, dtype, case, method):
+    """Refining a connected mesh gives the mesh that connecting the same refined
+    blocks gives: same blocks, connections (conforming or not, mappings, the
+    neighbor's face) and boundary conditions set after connect()."""
+    make = {
+        "fuel_gap_clad": _fuel_gap_clad,
+        "trapezoids": _trapezoids,
+        "two_rings": _plain_two_rings,
+        "nonconforming_rings": _nonconforming_rings,
+    }[case]
+    h, degrees, tol = 0.3, [2, 2], _connect_tol(dtype)
+
+    def coarse_mesh():
+        mesh = IGAMesh(mpi_context)
+        for patch in make(device, dtype):
+            mesh.add_block(patch)
+        mesh.connect(tol=tol)
+        # A boundary condition set on the coarse mesh, after connect()
+        mesh.blocks[0].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+        mesh.blocks[0].set_boundary_albedo(0, False, 0.5)
+        return mesh
+
+    # Refined in place
+    mesh = coarse_mesh()
+    counts = mesh.refine_counts(h)
+    if method == "refine_to_size":
+        mesh.refine_to_size(h, degrees)
+    elif method == "refine_spans":
+        mesh.refine_spans(counts, degrees)
+    else:
+        mesh.refine([3, 2], degrees)
+        counts = [[[3] * len(c[0]), [2] * len(c[1])] for c in counts]
+
+    # The same blocks connected afresh
+    fresh = IGAMesh(mpi_context)
+    for block in coarse_mesh().blocks:
+        fresh.add_block(
+            block.elevate_degree(
+                [max(p, block.get_degree(d)) for d, p in enumerate(degrees)]
+            ).refine_spans(counts[len(fresh.blocks)])
+        )
+    fresh.connect(tol=tol)
+    fresh.blocks[0].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+    fresh.blocks[0].set_boundary_albedo(0, False, 0.5)
+
+    assert len(mesh.blocks) == len(fresh.blocks)
+    for a, b in zip(mesh.blocks, fresh.blocks):
+        _assert_same_geometry(a, b)
+    assert _faces(mesh) == _faces(fresh)
+    for a, b in zip(mesh.blocks, fresh.blocks):
+        for d in range(a.ndim):
+            for up in (False, True):
+                ca = a.get_boundary_info(d, up).connections
+                cb = b.get_boundary_info(d, up).connections
+                for x, y in zip(ca, cb):
+                    assert (x.neighbor_face is None) == x.conforming
+                    if not x.conforming:
+                        _assert_same_geometry(x.neighbor_face, y.neighbor_face)
+
+    if method == "refine_to_size" and case != "nonconforming_rings":
+        assert all(c.conforming for c in _connections(mesh))
+    mesh.finalize()
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_mesh_refine_spans_checks(device, dtype):
+    """Counts needs one entry per block, and per span."""
+    mesh = IGAMesh(mpi_context)
+    for patch in _plain_two_rings(device, dtype):
+        mesh.add_block(patch)
+    mesh.connect()
+    with pytest.raises(RuntimeError, match="one entry per block"):
+        mesh.refine_spans([[[1], [1]]])
+    with pytest.raises(RuntimeError, match="one factor per knot span"):
+        mesh.refine_spans([[[1, 1], [1]]] * 2)
