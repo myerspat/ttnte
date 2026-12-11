@@ -191,9 +191,13 @@ def test_store_angular_flux_and_release():
             _rel(cross.get_dense_angular_flux(gid), exact.get_dense_angular_flux(gid))
             < 1e-4
         )
-    # keep_angular_flux is off: the TT is released after the solve
-    with pytest.raises(RuntimeError):
-        cross.get_patch_angular_flux_tt(cross.local_gids[0])
+    # A stored angular flux of sampled transport is the cross's own TT: kept even
+    # with keep_angular_flux off
+    assert cross.get_patch_angular_flux_tt(cross.local_gids[0])
+    # Neither stored nor kept: the TT is released after the solve
+    released = _solve(2, True, TransportSolve.CROSS)
+    with pytest.raises(RuntimeError, match="No TT held"):
+        released.get_patch_angular_flux_tt(released.local_gids[0])
     # An exact transport solve has no cross
     with pytest.raises(RuntimeError, match="No cross"):
         exact.get_cross()
