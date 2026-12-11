@@ -99,6 +99,8 @@ struct NeighborInfo {
   /// Non-conforming connections: the neighbor's face as a patch of one
   /// dimension less (its knot vectors, degrees and weights are needed to
   /// integrate the interface after the mesh is distributed over ranks).
+  /// Also set for every connection to a block on another rank after
+  /// Mesh::cull_blocks(), so the mesh can still be refined there.
   std::shared_ptr<cad::Patch> neighbor_face;
 
   /// @return To string method for printing

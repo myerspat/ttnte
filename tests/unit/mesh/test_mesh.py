@@ -315,16 +315,12 @@ def test_mesh_refine_blocks(device, dtype, method):
     assert len(conns) == 2
     assert all(c.conforming == (method == "refine") for c in conns)
 
-    # Refinement is allowed until finalize() (after connect() it re-matches the
-    # connections: test_mesh_refine_connected_matches_fresh_connect)
+    # Refinement is allowed at any stage: after connect() it re-matches the
+    # connections (test_mesh_refine_connected_matches_fresh_connect), after
+    # finalize() the blocks keep their GIDs
     mesh.finalize()
-    for refine in (
-        lambda: mesh.refine([2, 2]),
-        lambda: mesh.refine_to_size(0.5),
-        lambda: mesh.refine_spans([[[1], [1]]] * 2),
-    ):
-        with pytest.raises(RuntimeError, match="already been"):
-            refine()
+    mesh.refine([2, 1])
+    assert [b.gid for b in mesh.blocks] == [0, 1]
 
 
 @pytest.mark.parametrize("device, dtype", test_params)
@@ -462,9 +458,9 @@ def test_mesh_refine_counts_isolated_and_checks(device, dtype):
     assert mesh.refine_counts(0.9) == [patches[0].size_factors(0.9)]
     with pytest.raises(RuntimeError, match="must be positive"):
         mesh.refine_counts(0.0)
+    # Finalized, with every block here, the counts are per GID
     mesh.finalize()
-    with pytest.raises(RuntimeError, match="already been"):
-        mesh.refine_counts(0.9)
+    assert mesh.refine_counts(0.9) == [patches[0].size_factors(0.9)]
 
 
 def _nonconforming_rings(device, dtype):
@@ -571,7 +567,89 @@ def test_mesh_refine_spans_checks(device, dtype):
     for patch in _plain_two_rings(device, dtype):
         mesh.add_block(patch)
     mesh.connect()
-    with pytest.raises(RuntimeError, match="one entry per block"):
+    with pytest.raises(RuntimeError, match="one entry per block of the whole mesh"):
         mesh.refine_spans([[[1], [1]]])
     with pytest.raises(RuntimeError, match="one factor per knot span"):
         mesh.refine_spans([[[1, 1], [1]]] * 2)
+
+
+# =============================================================================
+# Refinement after distribution (cull_blocks, as TransportDriver.distribute)
+def _connect_finalize(patches, dtype):
+    mesh = IGAMesh(mpi_context)
+    for patch in patches:
+        mesh.add_block(patch)
+    mesh.connect(tol=_connect_tol(dtype))
+    mesh.blocks[0].set_boundary_type(0, False, BoundaryType.REFLECTIVE)
+    mesh.finalize()
+    return mesh
+
+
+@pytest.mark.parametrize("device, dtype", test_params)
+@pytest.mark.parametrize("case", ["fuel_gap_clad", "trapezoids", "nonconforming_rings"])
+@pytest.mark.parametrize("keep_every", [2, 3])
+def test_mesh_refine_after_cull_matches_full(device, dtype, case, keep_every):
+    """A rank's part of a coarse mesh refined after culling (counts taken before)
+    equals that part of the whole mesh refined: blocks, GIDs, faces and every
+    connection, including those to blocks on other ranks, whose faces are rebuilt
+    from the coarse ones cull_blocks() keeps."""
+    make = {
+        "fuel_gap_clad": _fuel_gap_clad,
+        "trapezoids": _trapezoids,
+        "nonconforming_rings": _nonconforming_rings,
+    }[case]
+    h, degrees = 0.3, [2, 2]
+
+    full = _connect_finalize(make(device, dtype), dtype)
+    counts = full.refine_counts(h)
+    full.refine_spans(counts, degrees)
+
+    # This rank (0) keeps every keep_every-th block; the rest go to rank 1
+    part = _connect_finalize(make(device, dtype), dtype)
+    assert part.refine_counts(h) == counts
+    num = len(part.blocks)
+    gid2rank = {g: 0 if g % keep_every == 0 else 1 for g in range(num)}
+    keep = [g for g in range(num) if gid2rank[g] == 0]
+    part.cull_blocks(torch.tensor(keep, dtype=torch.int64), gid2rank)
+    remote = [
+        c
+        for b in part.blocks
+        for d in range(2)
+        for up in (False, True)
+        for c in b.get_boundary_info(d, up).connections
+        if c.mpi_rank == 1
+    ]
+    assert remote and all(c.neighbor_face is not None for c in remote)
+    with pytest.raises(RuntimeError, match="before distributing"):
+        part.refine_counts(h)
+    part.refine_spans(counts, degrees)
+
+    assert [b.gid for b in part.blocks] == keep
+    for block in part.blocks:
+        ref = full.blocks[block.gid]
+        _assert_same_geometry(block, ref)
+        for d in range(2):
+            for up in (False, True):
+                info, ref_info = (
+                    block.get_boundary_info(d, up),
+                    ref.get_boundary_info(d, up),
+                )
+                assert info.type == ref_info.type
+                ca, cb = info.connections, ref_info.connections
+                assert len(ca) == len(cb)
+                for x, y in zip(ca, cb):
+                    assert (x.gid, x.fid, x.dim, x.is_upper) == (
+                        y.gid,
+                        y.fid,
+                        y.dim,
+                        y.is_upper,
+                    )
+                    assert x.mpi_rank == gid2rank[x.gid]
+                    assert x.conforming == y.conforming
+                    assert repr(x.mapping) == repr(y.mapping)
+                    if x.mpi_rank == 1:
+                        # The remote face rebuilt here is the refined block's face
+                        face = full.blocks[x.gid].get_boundary(x.dim, x.is_upper)
+                        _assert_same_geometry(x.neighbor_face, face)
+                    elif not x.conforming:
+                        _assert_same_geometry(x.neighbor_face, y.neighbor_face)

@@ -12,6 +12,7 @@
 #include <torch/types.h>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ttnte::mesh {
 
@@ -95,16 +96,38 @@ private:
     }
   }
 
-  /// @brief Replace every block by make(block, index), before finalize().
-  /// Each face keeps its boundary information (type, albedo, incident source,
-  /// connections), except a projected incident source, which is tied to the
-  /// face's basis. On a connected mesh every connection is then re-matched
-  /// to the neighbor's new face (update_connections()).
-  template<typename MakeBlock>
-  void replace_blocks(const std::string& func_name, MakeBlock&& make)
+  /// @brief Every parametric direction of an ndim block, in order.
+  static std::vector<size_t> all_dims(size_t ndim)
+  {
+    std::vector<size_t> dims(ndim);
+    std::iota(dims.begin(), dims.end(), size_t {0});
+    return dims;
+  }
+
+  /// @return The index in blocks_ of the block with this GID, or -1 if it is
+  /// not on this rank. Before finalize() a GID is the block's index.
+  int64_t local_index(int64_t gid) const
+  {
+    if (!is_finalized_)
+      return gid;
+    const auto it = index_map_.find(gid);
+    return it == index_map_.end() ? -1 : static_cast<int64_t>(it->second);
+  }
+
+  /// @brief Replace every block by refine(block, gid, dims), dims all its
+  /// directions. Each face keeps its boundary information (type, albedo,
+  /// incident source, connections), except a projected incident source,
+  /// which is tied to the face's basis, and each block its GID. On a
+  /// connected mesh every connection is then re-matched to the neighbor's
+  /// new face (update_connections()), which refine() also builds for
+  /// neighbors on other ranks.
+  /// @param refine (patch, gid, dims) -> refined patch, where the patch is a
+  /// block (dims all its directions) or a face of block `gid` (dims the
+  /// block's directions along the face, in order).
+  template<typename Refine>
+  void replace_blocks(const std::string& func_name, Refine&& refine)
   {
     std::lock_guard<std::mutex> lock(mesh_mutex);
-    is_not_finalized_or_error(func_name);
 
     for (size_t i = 0; i < blocks_.size(); i++) {
       auto& bptr = blocks_[i];
@@ -119,12 +142,17 @@ private:
             "cannot be carried over to a refined block");
         }
       }
-      auto refined = std::make_shared<BlockType>(make(*bptr, i));
+      const int64_t gid =
+        is_finalized_ ? bptr->get_gid() : static_cast<int64_t>(i);
+      auto refined = std::make_shared<BlockType>(
+        refine(*bptr, gid, all_dims(bptr->get_ndim())));
       refined->get_boundary_info() = bptr->get_boundary_info();
+      if (is_finalized_)
+        refined->set_gid(gid);
       bptr = std::move(refined);
     }
     if (is_connected_)
-      update_connections(func_name);
+      update_connections(func_name, refine);
   }
 
   /// @brief Re-match every connection of a connected mesh to the faces its
@@ -132,8 +160,14 @@ private:
   /// conforming if the faces agree control point by control point, else
   /// non-conforming (the same surface refined differently), keeping the
   /// neighbor's face for the interface integrals. The neighbors themselves
-  /// do not change, so no geometric search is needed.
-  void update_connections(const std::string& func_name)
+  /// do not change, so no geometric search is needed. A neighbor on another
+  /// rank is not here: its face is rebuilt from the one cull_blocks() kept
+  /// (NeighborInfo::neighbor_face), refined as the neighbor was. Refining a
+  /// block's face along its directions gives the face of the refined block,
+  /// since knot insertion and degree elevation act on every row of control
+  /// points alike and keep a clamped patch's end rows.
+  template<typename Refine>
+  void update_connections(const std::string& func_name, Refine&& refine)
   {
     for (auto& block : blocks_) {
       const auto ndim = block->get_ndim();
@@ -144,10 +178,26 @@ private:
             continue;
           const auto face = block->get_boundary(dim, is_upper);
           for (auto& conn : info.get_connections()) {
-            // Before finalize() a connection's GID is its neighbor's index
-            const auto other =
-              blocks_[static_cast<size_t>(conn.gid)]->get_boundary(
+            const int64_t idx = local_index(conn.gid);
+            BlockTypePtr other;
+            if (idx >= 0) {
+              other = blocks_[static_cast<size_t>(idx)]->get_boundary(
                 conn.dim, conn.is_upper);
+            } else {
+              if (!conn.neighbor_face) {
+                throw utils::runtime_error(*this, error_context(func_name),
+                  "A connection to a block on another rank carries no face "
+                  "of it to refine (cull_blocks() keeps one)");
+              }
+              if (!conn.neighbor_face->is_finalized())
+                conn.neighbor_face->finalize();
+              std::vector<size_t> dims;
+              for (size_t d = 0; d < ndim; d++)
+                if (d != conn.dim)
+                  dims.push_back(d);
+              other = std::make_shared<BlockType>(
+                refine(*conn.neighbor_face, conn.gid, dims));
+            }
             auto [is_coupled, mapping, mapping_other] =
               get_boundary_mapping(face, other, dim, conn.dim, connect_tol_);
             const bool conforming = is_coupled;
@@ -163,28 +213,32 @@ private:
             }
             conn.mapping = mapping;
             conn.conforming = conforming;
-            conn.neighbor_face = conforming ? nullptr : other;
+            // A remote neighbor's face is kept for the next refinement
+            conn.neighbor_face = (conforming && idx >= 0) ? nullptr : other;
           }
         }
       }
     }
   }
 
-  /// @return Per direction, the larger of degrees[d] and the block's degree
-  /// (least degrees, as igakit's cad.refine), or empty if `degrees` is.
-  std::vector<int64_t> least_degrees(const BlockType& block,
-    const std::vector<int64_t>& degrees, const std::string& func_name) const
+  /// @return For the directions `dims` of a block (or of its face, whose
+  /// k-th direction is dims[k]), the larger of degrees[dims[k]] and the
+  /// patch's own degree (least degrees, as igakit's cad.refine), or empty if
+  /// `degrees` is.
+  std::vector<int64_t> least_degrees(const BlockType& patch,
+    const std::vector<size_t>& dims, const std::vector<int64_t>& degrees,
+    const std::string& func_name) const
   {
     if (degrees.empty())
       return {};
-    if (degrees.size() != block.get_ndim()) {
+    if (degrees.size() != blocks_.front()->get_ndim()) {
       throw utils::runtime_error(*this, error_context(func_name),
         "`degrees` must be empty or have one entry per parametric "
         "dimension");
     }
-    std::vector<int64_t> targets(degrees.size());
-    for (size_t d = 0; d < degrees.size(); d++)
-      targets[d] = std::max(degrees[d], block.get_degree(d));
+    std::vector<int64_t> targets(dims.size());
+    for (size_t k = 0; k < dims.size(); k++)
+      targets[k] = std::max(degrees[dims[k]], patch.get_degree(k));
     return targets;
   }
 
@@ -319,63 +373,90 @@ public:
     global_num_blocks_ = blocks_.size();
   }
 
-  /// @brief Uniform refinement of every block, before finalize(): each is
-  /// elevated to at least `degrees` (if given), then every knot span is split
-  /// into factors[d] equal parametric pieces (BlockType::elevate_degree(),
+  /// @brief Uniform refinement of every block: each is elevated to at least
+  /// `degrees` (if given), then every knot span is split into factors[d]
+  /// equal parametric pieces (BlockType::elevate_degree(),
   /// BlockType::refine(): igakit's cad.refine(nrb, factor, degree)).
-  /// Blocks keep their order, fill, fixed source and boundary conditions;
-  /// on a connected mesh the connections are re-matched (replace_blocks()),
-  /// so faces whose directions get different factors become non-conforming.
+  /// Blocks keep their order, GID, fill, fixed source and boundary
+  /// conditions; on a connected mesh the connections are re-matched
+  /// (replace_blocks()), so faces whose directions get different factors
+  /// become non-conforming. Allowed at any stage, also on a distributed
+  /// mesh, but before anything is assembled or set up on it.
   /// @param factors One factor >= 1 per parametric dimension.
   /// @param degrees Least degree per parametric dimension, or empty.
   void refine(const std::vector<int64_t>& factors,
     const std::vector<int64_t>& degrees = {})
   {
-    replace_blocks("refine", [&](const BlockType& block, size_t) {
-      const auto targets = least_degrees(block, degrees, "refine");
-      if (targets.empty())
-        return block.refine(factors);
-      return block.elevate_degree(targets).refine(factors);
-    });
+    replace_blocks("refine",
+      [&](const BlockType& patch, int64_t, const std::vector<size_t>& dims) {
+        if (factors.size() != blocks_.front()->get_ndim()) {
+          throw utils::runtime_error(*this, error_context("refine"),
+            "`factors` must have one entry per parametric dimension");
+        }
+        std::vector<int64_t> f;
+        for (auto d : dims)
+          f.push_back(factors[d]);
+        const auto targets = least_degrees(patch, dims, degrees, "refine");
+        if (targets.empty())
+          return patch.refine(f);
+        return patch.elevate_degree(targets).refine(f);
+      });
   }
 
-  /// @brief Refinement of every block with one factor per knot span, before
-  /// finalize(): block i is elevated to at least `degrees` (if given), then
-  /// the k-th span along direction d is split into counts[i][d][k] equal
-  /// parametric pieces (BlockType::refine_spans()). With refine_counts() on
-  /// a connected mesh, conforming faces stay conforming. Blocks keep their
-  /// order, fill, fixed source and boundary conditions; on a connected mesh
-  /// the connections are re-matched (replace_blocks()).
-  /// @param counts Per block (insertion order), per direction, one factor
-  /// per knot span.
+  /// @brief Refinement of every block with one factor per knot span: block
+  /// `gid` is elevated to at least `degrees` (if given), then its k-th span
+  /// along direction d is split into counts[gid][d][k] equal parametric
+  /// pieces (BlockType::refine_spans()). With refine_counts() of the
+  /// connected coarse mesh, conforming faces stay conforming. Blocks keep
+  /// their order, GID, fill, fixed source and boundary conditions; on a
+  /// connected mesh the connections are re-matched (replace_blocks()). On a
+  /// distributed mesh only this rank's blocks are refined, and the faces of
+  /// their neighbors on other ranks are rebuilt here from `counts`, so take
+  /// them from refine_counts() before distributing (every rank gets the same
+  /// ones). Allowed at any stage, but before anything is assembled or set up
+  /// on the mesh.
+  /// @param counts Per GID (before finalize(), the insertion order), per
+  /// direction, one factor per knot span, for every block of the mesh.
   /// @param degrees Least degree per parametric dimension, or empty.
   void refine_spans(
     const std::vector<std::vector<std::vector<int64_t>>>& counts,
     const std::vector<int64_t>& degrees = {})
   {
-    if (counts.size() != blocks_.size()) {
+    if (counts.size() != global_num_blocks_) {
       throw utils::runtime_error(*this, error_context("refine_spans"),
-        "`counts` must have one entry per block");
+        "`counts` must have one entry per block of the whole mesh");
     }
-    replace_blocks("refine_spans", [&](const BlockType& block, size_t i) {
-      const auto targets = least_degrees(block, degrees, "refine_spans");
+    replace_blocks("refine_spans", [&](const BlockType& patch, int64_t gid,
+                                     const std::vector<size_t>& dims) {
+      const auto& c = counts[static_cast<size_t>(gid)];
+      if (c.size() != blocks_.front()->get_ndim()) {
+        throw utils::runtime_error(*this, error_context("refine_spans"),
+          "Every entry of `counts` must have one entry per parametric "
+          "dimension");
+      }
+      std::vector<std::vector<int64_t>> f;
+      for (auto d : dims)
+        f.push_back(c[d]);
+      const auto targets = least_degrees(patch, dims, degrees, "refine_spans");
       if (targets.empty())
-        return block.refine_spans(counts[i]);
-      return block.elevate_degree(targets).refine_spans(counts[i]);
+        return patch.refine_spans(f);
+      return patch.elevate_degree(targets).refine_spans(f);
     });
   }
 
   /// @brief Refinement of every block to a target element size, after
-  /// elevating to at least `degrees`. Blocks keep their order, fill, fixed
-  /// source and boundary conditions.
+  /// elevating to at least `degrees`. Blocks keep their order, GID, fill,
+  /// fixed source and boundary conditions.
   /// - Before connect(): each block on its own (BlockType::refine_to_size()):
   ///   every knot span is split into ceil(L / h) equal parametric pieces, L
   ///   its longest boundary edge. Neighbors generally end up with different
   ///   knots along shared faces (non-conforming interfaces, which connect()
   ///   detects).
-  /// - After connect(), before finalize(): refine_spans(refine_counts(h)),
-  ///   so spans tied through conforming faces share one count and those
-  ///   faces stay conforming; the connections are re-matched.
+  /// - After connect(), while every block is on this rank:
+  ///   refine_spans(refine_counts(h)), so spans tied through conforming faces
+  ///   share one count and those faces stay conforming; the connections are
+  ///   re-matched. On a distributed mesh call refine_counts() before
+  ///   distributing and refine_spans() after.
   /// @param h Target element size (physical units, > 0).
   /// @param degrees Least degree per parametric dimension, or empty.
   void refine_to_size(double h, const std::vector<int64_t>& degrees = {})
@@ -384,9 +465,10 @@ public:
       refine_spans(refine_counts(h), degrees);
       return;
     }
-    replace_blocks("refine_to_size", [&](const BlockType& block, size_t) {
-      return block.refine_to_size(h, degrees);
-    });
+    replace_blocks("refine_to_size",
+      [&](const BlockType& patch, int64_t, const std::vector<size_t>&) {
+        return patch.refine_to_size(h, degrees);
+      });
   }
 
   /// @brief Pieces per knot span for a target element size that keep the
@@ -397,17 +479,19 @@ public:
   /// that are already non-conforming tie nothing. The counts depend only on
   /// the coarse geometry, so every rank holding the coarse mesh gets the
   /// same ones. Degree elevation keeps the distinct knots, so they hold at
-  /// any degree.
+  /// any degree. Needs every block on this rank (before distributing).
   /// @param h Target element size (physical units, > 0).
-  /// @return Per block (in insertion order, the GIDs finalize() assigns),
-  /// per direction, one factor per knot span (BlockType::refine_spans()).
+  /// @return Per GID (insertion order), per direction, one factor per knot
+  /// span (refine_spans()).
   std::vector<std::vector<std::vector<int64_t>>> refine_counts(double h)
   {
     std::lock_guard<std::mutex> lock(mesh_mutex);
     is_connected_or_error("refine_counts");
-    // Before finalize() a connection's GID is its neighbor's index in
-    // blocks_ (connect()); distribution later renumbers the local blocks
-    is_not_finalized_or_error("refine_counts");
+    if (blocks_.size() != global_num_blocks_) {
+      throw utils::runtime_error(*this, error_context("refine_counts"),
+        "Needs every block of the mesh: call it before distributing, then "
+        "refine_spans() with its counts after");
+    }
 
     // Every block's own counts, and a union-find over all its spans
     std::vector<std::vector<std::vector<int64_t>>> counts;
@@ -443,7 +527,7 @@ public:
           for (const auto& conn : info.get_connections()) {
             if (!conn.conforming)
               continue;
-            const auto b = static_cast<size_t>(conn.gid);
+            const auto b = static_cast<size_t>(local_index(conn.gid));
             int64_t i = 0;
             for (int64_t da = 0; da < ndim; da++) {
               if (da == dim)
@@ -1008,6 +1092,31 @@ public:
       keep_gids.ndimension() == 1 && keep_gids.size(0) <= blocks_.size(),
       "`keep_gids` must be 1-D and not longer than then number of blocks in\n"
       "the mesh");
+    // A connection to a block that leaves this rank keeps that block's face
+    // (NeighborInfo::neighbor_face), so refinement can rebuild it here
+    // (update_connections())
+    {
+      auto acc = keep_gids.accessor<int64_t, 1>();
+      std::unordered_set<int64_t> kept(acc.data(), acc.data() + acc.size(0));
+      for (int64_t i = 0; i < keep_gids.size(0); i++) {
+        auto& block = blocks_[index_map_.at(acc[i])];
+        const auto ndim = block->get_ndim();
+        for (size_t dim = 0; dim < ndim; dim++) {
+          for (bool is_upper : {false, true}) {
+            auto& info = block->get_boundary_info(dim, is_upper);
+            for (auto& conn : info.get_connections()) {
+              if (kept.count(conn.gid) || conn.neighbor_face)
+                continue;
+              const auto it = index_map_.find(conn.gid);
+              if (it != index_map_.end())
+                conn.neighbor_face =
+                  blocks_[it->second]->get_boundary(conn.dim, conn.is_upper);
+            }
+          }
+        }
+      }
+    }
+
     MeshBlocks new_blocks_;
     GIDtoIdx new_index_map_;
     new_blocks_.reserve(keep_gids.size(0));

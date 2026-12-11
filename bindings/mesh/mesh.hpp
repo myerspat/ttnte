@@ -39,33 +39,40 @@ void register_Mesh(py::module_& m, const std::string& typestr)
     .def("add_block", &Mesh::add_block, py::arg("new_block"))
     .def("refine", &Mesh::refine, py::arg("factors"),
       py::arg("degrees") = std::vector<int64_t> {},
-      "Before finalize(): elevate every block to at least `degrees` (if "
-      "given) and split each knot span into factors[d] equal parametric "
-      "pieces (igakit's cad.refine(nrb, factor, degree)). Blocks keep their "
-      "order, fill, sources and boundary conditions; on a connected mesh the "
-      "connections are re-matched to the refined faces.")
+      "Elevate every block to at least `degrees` (if given) and split each "
+      "knot span into factors[d] equal parametric pieces (igakit's "
+      "cad.refine(nrb, factor, degree)). Blocks keep their order, GID, fill, "
+      "sources and boundary conditions; on a connected mesh the connections "
+      "are re-matched to the refined faces. Any stage, before assembly.")
     .def("refine_spans", &Mesh::refine_spans, py::arg("counts"),
       py::arg("degrees") = std::vector<int64_t> {},
-      "Before finalize(): elevate every block to at least `degrees` (if "
-      "given) and split the k-th knot span of block i along direction d "
-      "into counts[i][d][k] pieces (Patch.refine_spans). With "
-      "refine_counts() on a connected mesh, conforming faces stay "
-      "conforming; the connections are re-matched to the refined faces.")
+      "Elevate every block to at least `degrees` (if given) and split the "
+      "k-th knot span of block `gid` along direction d into "
+      "counts[gid][d][k] pieces (Patch.refine_spans); counts covers the "
+      "whole mesh. With refine_counts() of the connected coarse mesh, "
+      "conforming faces stay conforming; the connections are re-matched. On "
+      "a distributed mesh only this rank's blocks are refined (take counts "
+      "before distributing). Any stage, before assembly.")
     .def("refine_to_size", &Mesh::refine_to_size, py::arg("h"),
       py::arg("degrees") = std::vector<int64_t> {},
       "Refine every block to elements of about size `h` (each knot span "
       "split into ceil(L / h) pieces, L its longest edge), after elevating "
       "to at least `degrees`. Before connect(): each block on its own, so "
-      "neighbors may become non-conforming. After connect(), before "
-      "finalize(): refine_spans(refine_counts(h)), keeping conforming faces "
-      "conforming.")
+      "neighbors may become non-conforming. After connect(), with every "
+      "block on this rank: refine_spans(refine_counts(h)), keeping "
+      "conforming faces conforming.")
     .def("refine_counts", &Mesh::refine_counts, py::arg("h"),
-      "After connect(), before finalize(): pieces per knot span, per block "
+      "After connect(), before distributing: pieces per knot span, per GID "
       "(insertion order) and direction, for elements of about size `h` that "
       "keep conforming faces conforming: spans tied through conforming faces "
       "share their largest ceil(L / h). Refine each coarse block with "
       "Patch.refine_spans(counts[block]).")
     .def("connect", &Mesh::connect, py::arg("tol") = 1e-8)
+    .def("cull_blocks", &Mesh::cull_blocks, py::arg("keep_gids"),
+      py::arg("gid2rank"),
+      "Keep only the blocks whose GIDs are in keep_gids (this rank's part of "
+      "the partition gid2rank, GID -> rank); connections to the others keep "
+      "their face (neighbor_face). TransportDriver.distribute() calls it.")
     .def_static("get_boundary_mapping", &Mesh::get_boundary_mapping,
       py::arg("face_a"), py::arg("face_b"), py::arg("dim_a"), py::arg("dim_b"),
       py::arg("tol") = 1e-8)
