@@ -839,20 +839,23 @@ public:
     is_not_finalized_or_error("connect");
     check_added_blocks("connect");
 
-    // Calculate the global bounding box
+    // Calculate the global bounding box from points ON the geometry, not from
+    // the control points: a curved boundary's control points can lie outside
+    // the domain (the middle control point of a 90-degree arc of radius r is
+    // at r sqrt(2)), which would place set_axis_aligned_conditions()' planes
+    // beyond the faces that lie on them. A flat face is sampled exactly at
+    // every point, so the planes come out exactly; a curved surface can only
+    // come out inside its true extent, never beyond it.
     {
-      auto it = blocks_.cbegin();
-      bbox_ = (*it)->get_bbox().to(torch::kFloat64);
-      auto bbox_min = bbox_[0];
-      auto bbox_max = bbox_[1];
-      it++;
-
-      while (it != blocks_.cend()) {
-        const auto& bbox = (*it)->get_bbox();
-
-        bbox_min = torch::min(bbox_min, bbox[0]);
-        bbox_max = torch::max(bbox_max, bbox[1]);
-        it++;
+      const std::vector<double> s = {0.0, 0.25, 0.5, 0.75, 1.0};
+      torch::Tensor bbox_min, bbox_max;
+      for (const auto& bptr : blocks_) {
+        const auto points = sample_face(bptr, s);
+        const auto flat = points.reshape({-1, points.size(-1)});
+        const auto lo = std::get<0>(flat.min(0));
+        const auto hi = std::get<0>(flat.max(0));
+        bbox_min = bbox_min.defined() ? torch::min(bbox_min, lo) : lo;
+        bbox_max = bbox_max.defined() ? torch::max(bbox_max, hi) : hi;
       }
       bbox_ = torch::stack({bbox_min, bbox_max}, 0);
     }

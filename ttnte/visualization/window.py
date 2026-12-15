@@ -1,4 +1,3 @@
-import importlib.util
 import os
 
 import vtk
@@ -8,10 +7,13 @@ import pyvista as pv
 from ttnte.visualization.style import ScreenshotStyle, PlotterStyle
 
 
-def init_plotter(style: PlotterStyle, jupyter_backend="static"):
-    """"""
-    if importlib.util.find_spec("IPython") is not None:
-        pv.set_jupyter_backend(jupyter_backend)
+def init_plotter(style: PlotterStyle):
+    """A PyVista plotter for a standalone plot.
+
+    PyVista's Jupyter backend (a global
+    setting, e.g. ``pv.set_jupyter_backend("trame")`` in a notebook) is left as the
+    user set it; HTML export (``export_pv_plot``) does not depend on it.
+    """
     os.environ["EGL_LOG_LEVEL"] = "fatal"
     vtk.vtkLogger.SetStderrVerbosity(vtk.vtkLogger.VERBOSITY_OFF)
     vtk.vtkObject.GlobalWarningDisplayOff()

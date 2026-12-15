@@ -12,10 +12,10 @@ import pyvista as pv
 
 from ttnte import mpi_context
 from ttnte.cad import Patch
-from ttnte.cad._patch import PatchActors
+from ttnte.cad._patch import PatchActors, patch_slice
 from ttnte.cpp.ttnte_python.mesh import IGAMesh
 from ttnte.mesh._gather import GatheredPatch, gather_mesh_patches
-from ttnte.visualization.style import MplPatchStyle, PvPatchStyle
+from ttnte.visualization.style import MplPatchStyle, PvPatchStyle, resolve_backend
 from ttnte.visualization.window import (
     export_pv_plot,
     finalize_mpl_figure,
@@ -101,11 +101,10 @@ def plot(
         The settings for plotting. If this is `None` then the default visualization settings are
         used for the chosen backend.
     backend: "matplotlib", "pyvista", or "auto"
-        The plotting backend to use. Note that the backend must match the `style` passed. If
-        `backend == "matplotlib"` then `isinstance(style, ttnte.visualization.style.MplPatchStyle)`
-        must be `True` and the opposite is true for `backend == "pyvista"`. If `backend == "auto"`
-        then PyVista is used for non-sliced 3-D plotting while matplotlib is used for the
-        rest.
+        The plotting backend to use. A given `style` decides it (an `MplPatchStyle`
+        plots with matplotlib, a `PvPatchStyle` with PyVista), so `backend` may be left
+        "auto"; naming the other backend raises `ValueError`. Without a style, "auto"
+        uses PyVista for 3-D patches and matplotlib for the rest.
     solution: ttnte.driver.TransportSolution, optional
         If given (together with `gather=True`), every patch is colored by its field via
         `solution.get_local_field(gid)` -- must be spatial-only (`compute_scalar_flux()`'s
@@ -119,6 +118,12 @@ def plot(
     **kwargs: dict of any
         This includes the `plotter` for `backend == "pyvista"` and the `ax` for
         `backend == "matplotlib"`.
+
+    With PyVista, `style.mesh.opacity` may be a dict label -> opacity (labels as in the
+    legend: material, patch label or the field label; missing labels are opaque), and
+    `style.merge=True` (3-D, not sliced) draws the patches sharing a label as one surface
+    with their shared faces removed, one actor per label: a translucent region then shows
+    only its outer surface. Control points and nets cannot be merged and are not drawn.
 
     Returns
     -------
@@ -140,17 +145,8 @@ def plot(
 
     # Figure out auto backend and turn off control point/net
     # plotting if we're slicing a 3-D object
-    if backend == "auto":
-        if style is None:
-            style = MplPatchStyle() if blocks[0].ndim < 3 else PvPatchStyle()
-        backend = "matplotlib" if isinstance(style, MplPatchStyle) else "pyvista"
-
-    # Generate the default style if it hasn't been given
-    style = (
-        style
-        if style is not None
-        else (MplPatchStyle() if backend == "matplotlib" else PvPatchStyle())
-    )
+    # (a given style decides the backend)
+    backend, style = resolve_backend(backend, style, blocks[0].ndim)
     is_3d = blocks[0].ndim == 3 and style.normal is None
 
     # A given `solution` always wins, coloring every patch by its field
@@ -266,6 +262,14 @@ def plot(
         for i, label_str in enumerate(unique_labels):
             color_mapping[label_str] = mcolors.to_hex(raw_colors[i])
 
+    # Per-label opacity (PyVista): a dict label -> opacity, missing labels opaque
+    original_opacity = getattr(style.mesh, "opacity", None)
+    opacity_mapping = original_opacity if isinstance(original_opacity, dict) else None
+    merge = backend == "pyvista" and is_3d and getattr(style, "merge", False)
+    if merge:
+        show_ctrlpts = False
+        show_ctrlnet = False
+
     # Check if we are plotting a 3-D slice and disable control points and control net
     if style.normal is not None:
         show_ctrlpts = False
@@ -280,15 +284,14 @@ def plot(
         style.subplot.projection = "3d" if is_3d else None
         kwargs["ax"] = kwargs["fig"].add_subplot(111, **style.subplot.to_dict())
     elif backend == "pyvista" and "plotter" not in kwargs:
-        kwargs["plotter"] = init_plotter(
-            style.window,
-            "trame" if filename and filename.endswith("html") else "static",
-        )
+        kwargs["plotter"] = init_plotter(style.window)
     else:
         standalone = False
 
-    # Loop through all the patches and plot them
+    # Loop through all the patches and plot them (merged: collected per label and
+    # drawn below)
     actors = []
+    merged_grids = {}
     for patch, label_str in zip(blocks, patch_labels):
         if (
             patch.ndim == 3
@@ -311,6 +314,8 @@ def plot(
             if backend == "matplotlib":
                 style.mesh.facecolor = assigned_color
                 style.mesh.cmap = mcolors.ListedColormap([assigned_color])
+        if opacity_mapping is not None:
+            style.mesh.opacity = opacity_mapping.get(label_str, 1.0)
 
         # A live patch's field comes straight from `solution`; a gathered
         # patch's field was already evaluated on the owning rank and just
@@ -323,6 +328,12 @@ def plot(
                 if solution is not None
                 else None
             )
+
+        if merge:
+            # This patch's surface grid (and field), merged with its label's below
+            grid = patch_slice(patch, resolution, None, None, field=field)
+            merged_grids.setdefault(label_str, []).append(grid)
+            continue
 
         result = patch.plot(
             resolution=resolution,
@@ -338,9 +349,36 @@ def plot(
         if backend == "pyvista":
             actors.append(result[1])
 
+    # Merged: one surface per label. Points shared by neighbouring patches are
+    # merged (a tolerance relative to the mesh size), so the faces two patches
+    # share become interior and extract_surface() keeps only the label's outer
+    # surface (faces between different labels are kept by both)
+    if merge and merged_grids:
+        plotter = kwargs["plotter"]
+        bounds = np.array([g.bounds for gs in merged_grids.values() for g in gs])
+        extent = np.max(bounds[:, 1::2].max(0) - bounds[:, ::2].min(0))
+        for label_str, grids in merged_grids.items():
+            merged = (
+                grids[0].merge(grids[1:], merge_points=True, tolerance=1e-9 * extent)
+                if len(grids) > 1
+                else grids[0]
+            )
+            surface = merged.extract_surface(algorithm="dataset_surface")
+            mesh_kwargs = style.mesh.to_dict()
+            if not field_mode:
+                mesh_kwargs["color"] = color_mapping.get(label_str, "#808080")
+            elif mesh_kwargs.get("scalars") is None:
+                mesh_kwargs["scalars"] = "field"
+            if opacity_mapping is not None:
+                mesh_kwargs["opacity"] = opacity_mapping.get(label_str, 1.0)
+            actor = plotter.add_mesh(surface, **mesh_kwargs)
+            actors.append(PatchActors(patch=actor))
+
     # Restore the caller's style object (color/facecolor/cmap/vmin/vmax/clim/
     # norm were mutated above)
     style.mesh.color = original_color
+    if opacity_mapping is not None:
+        style.mesh.opacity = original_opacity
     if original_norm is not None:
         style.mesh.norm = original_norm
     style.mesh.cmap = original_cmap
@@ -402,9 +440,10 @@ def plot(
         assert plotter is not None and isinstance(style, PvPatchStyle)
         setup_pv_camera(plotter, style, blocks[0].ndim)
 
-        # Plot the legend
+        # Plot the legend: only the labels of the patches drawn (as the matplotlib
+        # legend), not every entry of a given color map
         labels = []
-        for label_str, color in color_mapping.items():
+        for label_str, color in used_mapping.items():
             labels.append([label_str, color, "r"])
 
         if show_ctrlpts:
@@ -414,8 +453,9 @@ def plot(
         if show_boundary:
             labels.append(["Patch Boundaries", style.boundary.color, "-"])
 
-        style.legend.labels = labels
-        plotter.add_legend(**style.legend.to_dict())
+        if labels:
+            style.legend.labels = labels
+            plotter.add_legend(**style.legend.to_dict())
 
         if filename is not None:
             # Save either a png or html

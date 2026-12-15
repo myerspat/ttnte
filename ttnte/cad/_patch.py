@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 
 from ttnte.cpp.ttnte_python.xs import MaterialLabel
 from ttnte.cpp.ttnte_python.cad import BSplineBasis, Patch
-from ttnte.visualization.style import MplPatchStyle, PvPatchStyle
+from ttnte.visualization.style import MplPatchStyle, PvPatchStyle, resolve_backend
 from ttnte.visualization.window import (
     export_pv_plot,
     finalize_mpl_figure,
@@ -567,10 +567,7 @@ def _plot_pyvista(
     # Create plotter if we don't already have one
     standalone = plotter is None
     if standalone:
-        plotter = init_plotter(
-            style.window,
-            "trame" if filename and filename.endswith("html") else "static",
-        )
+        plotter = init_plotter(style.window)
     assert isinstance(plotter, pv.Plotter)
 
     # A given `field` always wins, coloring by it regardless of
@@ -783,11 +780,10 @@ def plot(
         overridden to `"plasma"` for this call (restored afterward) -- pass your own
         `style.mesh.cmap` (any matplotlib/PyVista colormap name) to use something else.
     backend: "matplotlib", "pyvista", or "auto"
-        The plotting backend to use. Note that the backend must match the `style` passed. If
-        `backend == "matplotlib"` then `isinstance(style, ttnte.visualization.style.MplPatchStyle)`
-        must be `True` and the opposite is true for `backend == "pyvista"`. If `backend == "auto"`
-        then PyVista is used for non-sliced 3-D plotting while matplotlib is used for the
-        rest.
+        The plotting backend to use. A given `style` decides it (an `MplPatchStyle`
+        plots with matplotlib, a `PvPatchStyle` with PyVista), so `backend` may be left
+        "auto"; naming the other backend raises `ValueError`. Without a style, "auto"
+        uses PyVista for 3-D patches and matplotlib for the rest.
     field: torch.Tensor, optional
         A dense DOF-coefficient field defined on this patch's own basis (e.g.
         `some_transport_solution.get_local_field(gid).to_dense()`). If
@@ -811,17 +807,8 @@ def plot(
     """
     # Figure out auto backend and turn off control point/net
     # plotting if we're slicing a 3-D object
-    if backend == "auto":
-        if style is None:
-            style = MplPatchStyle() if self.ndim < 3 else PvPatchStyle()
-        backend = "matplotlib" if isinstance(style, MplPatchStyle) else "pyvista"
-
-    # Generate the default style if it hasn't been given
-    style = (
-        style
-        if style is not None
-        else (MplPatchStyle() if backend == "matplotlib" else PvPatchStyle())
-    )
+    # (a given style decides the backend)
+    backend, style = resolve_backend(backend, style, self.ndim)
 
     # Get the label for this patch. A given `field` always wins, coloring by
     # it regardless of `style.colorby` -- there's no reason to pass `field`
@@ -859,12 +846,6 @@ def plot(
             style.mesh.cmap = "plasma"
 
     if backend == "matplotlib":
-        if isinstance(style, PvPatchStyle):
-            raise ValueError(
-                "The `backend='matplotlib'` but the style given was `PvPatchStyle` "
-                "instead of `MplPatchStyle`"
-            )
-
         ax = kwargs.get("ax", None)
         result = _plot_matplotlib(
             self,

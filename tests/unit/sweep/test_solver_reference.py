@@ -129,3 +129,31 @@ def test_inner_forcing_saves_sweeps():
         runs[forcing] = (sw.k_eff, sw.equivalent_sweeps)
     assert abs(runs[0.1][0] - runs[0.0][0]) < 1e-9
     assert runs[0.1][1] < runs[0.0][1]
+
+
+@pytest.mark.parametrize("inner_tol", [0.0, 0.05])
+def test_inner_forcing_no_false_convergence(inner_tol):
+    """With forcing, an outer after a large change is solved loosely, so a small
+    change there is not convergence: the solve stops only after an outer solved to
+    at most max(tol, floor), i.e. after a previous change of at most
+    max(tol, floor) / inner_forcing. A floor looser than tol must not stall it."""
+    torch.set_default_dtype(torch.float64)
+    fills, xs = kaist(problem="2B", device=CPU, dtype=torch.float64)
+    tol, forcing = 1e-2, 0.1
+    sw = IGASweepDriver2D(_mesh(fills[2]), xs, mpi_context)
+    sw.setup(
+        _qset(),
+        SweepConfig(
+            tol=tol,
+            max_iter=1000,
+            verbose=False,
+            inner_forcing=forcing,
+            inner_tol=inner_tol,
+        ),
+    )
+    sw.solve_eigenvalue(tol)
+    assert sw.converged
+    errors = list(sw.errors)
+    assert errors[-1] < tol
+    assert len(errors) >= 2
+    assert forcing * min(errors[-2], 1.0) <= max(tol, inner_tol) + 1e-15

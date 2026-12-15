@@ -120,3 +120,86 @@ def test_plot_field_wins_over_colorby_default():
     assert legend is not None
     legend_labels = [t.get_text() for t in legend.get_texts()]
     assert "Field" in legend_labels
+
+
+# =============================================================================
+# The backend follows the style (Patch.plot, IGAMesh.plot)
+def _two_patch_mesh():
+    from ttnte import mpi_context
+    from ttnte.mesh import IGAMesh
+
+    mesh = IGAMesh(mpi_context)
+    mesh.add_block(_bspline_2d_patch(device, dtype))
+    mesh.connect()
+    mesh.finalize()
+    return mesh
+
+
+@pytest.mark.parametrize("target", ["patch", "mesh"])
+def test_plot_backend_from_style(target):
+    """A PyVista style plots with PyVista and a matplotlib style with matplotlib without
+    naming the backend; an explicit backend contradicting the style raises."""
+    import matplotlib.pyplot as plt
+
+    obj = _bspline_2d_patch(device, dtype) if target == "patch" else _two_patch_mesh()
+
+    result = obj.plot(resolution=4, style=PvPatchStyle())
+    plotter = result[0]
+    assert plotter.__class__.__name__ == "Plotter"
+    plotter.close()
+
+    ax = obj.plot(resolution=4, style=MplPatchStyle())
+    assert isinstance(ax, plt.Axes)
+    plt.close("all")
+
+    # No style: 2-D defaults to matplotlib
+    assert isinstance(obj.plot(resolution=4), plt.Axes)
+    plt.close("all")
+
+    with pytest.raises(ValueError, match="pass a matplotlib style"):
+        obj.plot(resolution=4, style=PvPatchStyle(), backend="matplotlib")
+    with pytest.raises(ValueError, match="pass a pyvista style"):
+        obj.plot(resolution=4, style=MplPatchStyle(), backend="pyvista")
+
+
+def test_plot_keeps_jupyter_backend(tmp_path):
+    """Plotting must not change PyVista's global Jupyter backend (a notebook's choice,
+    e.g. "trame" for interactive plots); HTML export works without it."""
+    import pyvista as pv
+
+    pv.set_jupyter_backend("trame")
+    try:
+        patch = _trilinear_3d_patch(device, dtype)
+        plotter, _ = patch.plot(resolution=4, style=PvPatchStyle())
+        plotter.close()
+        _two_patch_mesh().plot(resolution=4, style=PvPatchStyle())[0].close()
+        assert pv.global_theme.jupyter_backend == "trame"
+
+        html = tmp_path / "patch.html"
+        patch.plot(resolution=4, style=PvPatchStyle(), filename=str(html))
+        assert html.exists() and html.stat().st_size > 0
+        assert pv.global_theme.jupyter_backend == "trame"
+    finally:
+        pv.set_jupyter_backend("static")
+
+
+def test_mesh_legend_lists_only_drawn_labels():
+    """With a color map holding more labels than the mesh uses, both legends list only
+    the labels of the patches drawn."""
+    import matplotlib.pyplot as plt
+
+    mesh = _two_patch_mesh()
+    drawn = {b.fill.to_string() for b in mesh.blocks}
+    cmap = {label: "red" for label in drawn} | {"Unused A": "blue", "Unused B": "k"}
+
+    style = PvPatchStyle()
+    style.mesh.cmap = dict(cmap)
+    plotter, _ = mesh.plot(resolution=4, style=style)
+    assert {row[0] for row in style.legend.labels} == drawn
+    plotter.close()
+
+    style = MplPatchStyle()
+    style.mesh.cmap = dict(cmap)
+    ax = mesh.plot(resolution=4, style=style)
+    assert {t.get_text() for t in ax.get_legend().get_texts()} == drawn
+    plt.close("all")

@@ -339,14 +339,6 @@ State State::contract(const std::vector<tensor::Dimension>& dims,
       throw fail("Every index would be contracted (use sum())");
     return derived(DenseEngine(R.reshape(shape).contiguous()), Layout(lcores));
   }
-  for (int64_t k = k0 + 1; k < k1; k++)
-    for (const auto& idx : layout.core(k))
-      if (!is_contracted(idx))
-        throw fail("Core " + std::to_string(k) +
-                   " lies between contracted "
-                   "cores but holds the kept index " +
-                   idx.name());
-
   // The weights with their axes in layout order (cores k0..k1, each core's
   // contracted indices in order)
   std::vector<int64_t> perm;
@@ -357,67 +349,76 @@ State State::contract(const std::vector<tensor::Dimension>& dims,
           std::find(dims.begin(), dims.end(), idx.dimension()) - dims.begin()));
   const auto W = weights.to(tt[0].options()).permute(perm).contiguous();
 
-  // A core as (r_l, kept..., contracted..., r_r) (`kept_first`) or
-  // (r_l, contracted..., kept..., r_r), and the extents of both parts
+  // A core as (r_l, kept, contracted, r_r), its kept indices in order
   struct Parts {
     torch::Tensor t;
     int64_t kept = 1, cont = 1;
     Layout::Core kept_indices;
   };
-  auto parts = [&](int64_t k, bool kept_first) {
+  auto parts = [&](int64_t k) {
     const auto& indices = layout.core(k);
     auto t = split_core(as3(tt[k]), indices);
-    std::vector<int64_t> keep_axes, cont_axes;
+    std::vector<int64_t> order {0}, cont_axes;
     Parts p;
     for (size_t j = 0; j < indices.size(); j++) {
       if (is_contracted(indices[j])) {
         cont_axes.push_back(1 + j);
         p.cont *= indices[j].size();
       } else {
-        keep_axes.push_back(1 + j);
+        order.push_back(1 + j);
         p.kept *= indices[j].size();
         p.kept_indices.push_back(indices[j]);
       }
     }
-    std::vector<int64_t> order {0};
-    const auto& a = kept_first ? keep_axes : cont_axes;
-    const auto& b = kept_first ? cont_axes : keep_axes;
-    order.insert(order.end(), a.begin(), a.end());
-    order.insert(order.end(), b.begin(), b.end());
+    order.insert(order.end(), cont_axes.begin(), cont_axes.end());
     order.push_back(t.dim() - 1);
-    p.t = t.permute(order);
+    p.t = t.permute(order).reshape({t.size(0), p.kept, p.cont, t.size(-1)});
     return p;
   };
+  std::vector<Parts> P;
+  int64_t total = 1;
+  for (int64_t k = k0; k <= k1; k++) {
+    P.push_back(parts(k));
+    total *= P.back().cont;
+  }
 
-  // The cores k0..k1 as one core (a, kept, c)
+  // The cores k0..k1 as one core (a, kept, c). Cores between the first and
+  // the last may hold kept indices: the partial contraction T carries them
+  // with the weights' axes not yet contracted (`rest`). The sweep starts at
+  // the end whose core contracts more of W, so `rest` is the smaller of the
+  // two (e.g. mu|E|(gamma,x) starts at (gamma,x) and carries only mu).
   torch::Tensor merged;
   Layout::Core kept_indices;
-  if (k0 == k1) {
-    auto p = parts(k0, true);
-    const int64_t a = p.t.size(0), c = p.t.size(-1);
-    auto t = p.t.reshape({a, p.kept, p.cont, c});
-    merged = torch::einsum("akic,i->akc", {t, W.reshape({p.cont})});
-    kept_indices = p.kept_indices;
-  } else {
-    // Left to right: T (x, rest of W, b), x = (r_l of k0, k0's kept)
-    auto left = parts(k0, true);
-    const int64_t a = left.t.size(0), b0 = left.t.size(-1);
-    auto t0 = left.t.reshape({a * left.kept, left.cont, b0});
-    auto T = torch::einsum("xib,ir->xrb", {t0, W.reshape({left.cont, -1})});
-    for (int64_t k = k0 + 1; k < k1; k++) {
-      auto c = as3(tt[k]);
-      const int64_t dk = c.size(1);
-      T = T.reshape({T.size(0), dk, -1, T.size(-1)});
-      T = torch::einsum("xirb,bic->xrc", {T, c});
+  const int64_t n = static_cast<int64_t>(P.size());
+  if (P.front().cont >= P.back().cont) {
+    // Left to right: T (a, kept so far, rest, b)
+    auto T = torch::einsum(
+      "akib,ir->akrb", {P[0].t, W.reshape({P[0].cont, total / P[0].cont})});
+    kept_indices = P[0].kept_indices;
+    for (int64_t j = 1; j < n; j++) {
+      const auto& p = P[j];
+      T = T.reshape({T.size(0), T.size(1), p.cont, -1, T.size(-1)});
+      T = torch::einsum("aKjrb,bkjd->aKkrd", {T, p.t});
+      T = T.reshape({T.size(0), -1, T.size(3), T.size(4)});
+      kept_indices.insert(
+        kept_indices.end(), p.kept_indices.begin(), p.kept_indices.end());
     }
-    auto right = parts(k1, false);
-    const int64_t c = right.t.size(-1);
-    auto t1 = right.t.reshape({right.t.size(0), right.cont, right.kept, c});
-    merged = torch::einsum("xib,bikc->xkc", {T, t1})
-               .reshape({a, left.kept * right.kept, c});
-    kept_indices = left.kept_indices;
-    kept_indices.insert(
-      kept_indices.end(), right.kept_indices.begin(), right.kept_indices.end());
+    merged = T.reshape({T.size(0), T.size(1), T.size(3)});
+  } else {
+    // Right to left: T (a, rest, kept so far, b)
+    const auto& last = P.back();
+    auto T = torch::einsum(
+      "akib,ri->arkb", {last.t, W.reshape({total / last.cont, last.cont})});
+    kept_indices = last.kept_indices;
+    for (int64_t j = n - 2; j >= 0; j--) {
+      const auto& p = P[j];
+      T = T.reshape({T.size(0), -1, p.cont, T.size(2), T.size(3)});
+      T = torch::einsum("dkja,arjKb->drkKb", {p.t, T});
+      T = T.reshape({T.size(0), T.size(1), -1, T.size(4)});
+      kept_indices.insert(
+        kept_indices.begin(), p.kept_indices.begin(), p.kept_indices.end());
+    }
+    merged = T.reshape({T.size(0), T.size(2), T.size(3)});
   }
 
   // Replace cores k0..k1

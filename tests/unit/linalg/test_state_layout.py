@@ -133,6 +133,14 @@ CONTRACTIONS = [
     ("polar|azimuthal|x|y|energy", [D.ENERGY]),
     ("polar|azimuthal,space,energy", [D.SPACE]),
     ("polar|azimuthal|x|y|energy", [D.AZIMUTHAL, D.X, D.Y]),
+    # Kept indices between contracted cores
+    ("polar|azimuthal|space,energy", [D.POLAR, D.SPACE]),
+    ("polar|energy|azimuthal,space", [D.POLAR, D.AZIMUTHAL, D.SPACE]),  # balance
+    ("polar|energy|azimuthal,space", [D.POLAR, D.AZIMUTHAL]),
+    ("azimuthal|energy|polar,space", [D.AZIMUTHAL, D.POLAR]),  # left to right
+    ("polar|space|azimuthal|energy", [D.AZIMUTHAL, D.POLAR]),  # right to left
+    ("polar|x|energy|azimuthal,y", [D.POLAR, D.AZIMUTHAL, D.Y]),  # two between
+    ("energy,polar|x|azimuthal,y", [D.Y, D.POLAR]),  # kept on every core
 ]
 
 
@@ -172,8 +180,6 @@ def test_contract_scalar_flux_of_a_galerkin_like_state():
 
 def test_contract_rejects_bad_input():
     s, _, _ = random_state("polar|azimuthal|space,energy")
-    with pytest.raises(RuntimeError, match="between contracted"):
-        s.contract([D.POLAR, D.SPACE], torch.ones(3, 5))
     with pytest.raises(RuntimeError, match="twice"):
         s.contract([D.POLAR, D.POLAR], torch.ones(3, 3))
     with pytest.raises(RuntimeError, match="axis"):

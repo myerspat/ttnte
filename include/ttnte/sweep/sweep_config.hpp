@@ -139,7 +139,10 @@ struct SweepConfig {
   /// Inexact-Newton style forcing of the within-group-set tolerance (<= 0
   /// disables it): outer iteration k solves to max(floor, inner_forcing *
   /// min(e_{k-1}, 1)), e_{k-1} being the previous outer scalar flux change
-  /// (taken as 1 on the first outer) and floor the tolerance above.
+  /// (taken as 1 on the first outer) and floor the tolerance above. The
+  /// outer iteration converges only after an outer solved to at most
+  /// max(tol, floor): a loosely solved outer can change the flux little
+  /// without being close (a false convergence after a large change).
   double inner_forcing = 0.0;
   /// Maximum sweeps of one within-group-set solve (1 with RICHARDSON and
   /// JACOBI is classic source iteration).

@@ -822,3 +822,62 @@ def test_mesh_split_after_cull_matches_full(device, dtype, case, keep_every):
                     else:
                         assert x.neighbor_face is None
     assert remote > 0
+
+
+# =============================================================================
+# Global bounding box (set_axis_aligned_conditions)
+@pytest.mark.parametrize("device, dtype", test_params)
+def test_mesh_bbox_from_geometry_not_control_points(device, dtype):
+    """A pin cell (disk, two rings, moderator out to the square): the clad arcs' middle
+    control points (0.475 sqrt(2) = 0.672) lie beyond the cell's sides (0.63), so a
+    bounding box from control points misses every side.
+
+    The mesh's box comes from the geometry, so the four sides get the reflective
+    condition.
+    """
+    from ttnte.cad import surfaces
+
+    half = 0.63
+
+    def ring(arc, radius):
+        r = np.linalg.norm(np.asarray(arc.points)[0, :2])
+        return cad.ruled(arc, arc.copy().scale(radius / r))
+
+    def to_square(arc):
+        p = np.asarray(arc.points)
+        side = lambda q: q * half / np.abs(q[:2]).max()
+        return cad.ruled(arc, cad.line(side(p[0]), side(p[-1])))
+
+    disk = surfaces.circle(0.4096)
+    arcs = [disk.boundary(d, s) for d in (0, 1) for s in (0, 1)]
+    gap = [ring(a, 0.418) for a in arcs]
+    clad = [ring(g.boundary(1, 1), 0.475) for g in gap]
+    moderator = [to_square(c.boundary(1, 1)) for c in clad]
+
+    mesh = IGAMesh(mpi_context)
+    for srf in [disk] + gap + clad + moderator:
+        mesh.add_block(Patch.from_igakit(srf, device=device, dtype=dtype))
+    mesh.connect(tol=_connect_tol(dtype))
+    # The control points do reach beyond the cell
+    assert max(float(b.ctrlpts.abs().max()) for b in mesh.blocks) > 0.67
+    torch.testing.assert_close(
+        mesh.bbox,
+        torch.tensor([[-half, -half], [half, half]], dtype=torch.float64),
+        atol=1e-6,
+        rtol=0,
+    )
+
+    mesh.set_axis_aligned_conditions(
+        BCPlane(x_min=True, y_min=True, x_max=True, y_max=True),
+        BoundaryType.REFLECTIVE,
+        tol=1e-6,
+    )
+    reflective = [
+        (i, d, up)
+        for i, b in enumerate(mesh.blocks)
+        for d in range(2)
+        for up in (False, True)
+        if b.get_boundary_info(d, up).type == BoundaryType.REFLECTIVE
+    ]
+    # Exactly the moderator patches' outer faces (the last four blocks, v = 1)
+    assert reflective == [(i, 1, True) for i in range(9, 13)]

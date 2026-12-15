@@ -234,7 +234,14 @@ void SweepSolver::outer_iterations(double k_tol)
           .count();
     }
     const bool k_ok = !eigenvalue_mode_ || k_error < k_tol;
-    if (it > 0 && error < target && k_ok && samplers_settled()) {
+    // With inner_forcing, an outer after a large change is solved loosely
+    // (a single sweep may meet it), so its small change measures the inner
+    // work, not the error: accept convergence only after an outer solved at
+    // most to the outer tolerance (or to the fixed floor, if that is looser)
+    const double floor =
+      config_.inner_tol > 0 ? config_.inner_tol : 0.1 * config_.tol;
+    const bool inner_ok = inner_tol <= std::max(config_.tol, floor);
+    if (it > 0 && error < target && k_ok && inner_ok && samplers_settled()) {
       converged_ = true;
       it++;
       break;

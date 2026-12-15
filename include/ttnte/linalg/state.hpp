@@ -307,10 +307,11 @@ public:
   /// @brief Contract indices with a weight tensor:
   /// sum_{i_1..i_n} w[i_1..i_n] x[.., i_1, .., i_n, ..], e.g. the angular
   /// indices with the quadrature weights (the scalar flux). The indices may
-  /// sit in one core or across adjacent cores; every core strictly between
-  /// the first and the last one involved must hold only contracted indices.
-  /// The cores involved become one core of their kept indices (first core's,
-  /// then last core's); with none kept, the remaining rank matrix is
+  /// sit in one core or across several, and the cores between the first and
+  /// the last one involved may hold kept indices (e.g. mu|E|(gamma,x)
+  /// contracted over mu, gamma and x). The cores involved become one core of
+  /// their kept indices, in layout order; with none kept, the remaining rank
+  /// matrix is
   /// absorbed into the next core (the previous one at the end of the train).
   /// @param dims    The dimensions to contract, distinct, in the layout.
   /// @param weights One axis per entry of `dims`, in that order, each of the

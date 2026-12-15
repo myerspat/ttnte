@@ -651,6 +651,11 @@ class PvPatchStyle:
     normal: Optional[list | tuple] = None
     origin: tuple = (0, 0, 0)
     n_values: int = 10
+    # 3-D meshes (not sliced): draw the patches sharing a label (material,
+    # patch label or field) as one surface, their shared faces removed, one
+    # actor per label (IGAMesh.plot). Per-label opacity: mesh.opacity as a
+    # dict label -> opacity (also without merge).
+    merge: bool = False
 
     # Window settings
     window: PlotterStyle = field(default_factory=lambda: PlotterStyle(off_screen=True))
@@ -693,3 +698,48 @@ def get_patch_style(backend: Literal["matplotlib", "pyvista"]):
         The plotter settings for that backend.
     """
     return MplPatchStyle() if backend == "matplotlib" else PvPatchStyle()
+
+
+def resolve_backend(backend: str, style, ndim: int):
+    """The plotting backend and style of a ``plot()`` call.
+
+    A given ``style`` decides the backend (an ``MplPatchStyle`` plots with matplotlib, a
+    ``PvPatchStyle`` with PyVista); ``backend`` then only has to be ``"auto"`` or agree.
+    Without a style, ``"auto"`` picks PyVista for 3-D patches and matplotlib otherwise,
+    and the backend's default style is used.
+
+    Parameters
+    ----------
+    backend: "matplotlib", "pyvista", or "auto"
+        The requested backend.
+    style: MplPatchStyle, PvPatchStyle, or None
+        The requested style.
+    ndim: int
+        Parametric dimension of the patches plotted.
+
+    Returns
+    -------
+    backend, style: str and MplPatchStyle or PvPatchStyle
+        The backend to plot with and its style.
+
+    Raises
+    ------
+    ValueError
+        If ``backend`` is unknown, or names the other backend than ``style``'s.
+    """
+    if backend not in ("matplotlib", "pyvista", "auto"):
+        raise ValueError(
+            f"backend must be 'matplotlib', 'pyvista' or 'auto', got {backend!r}"
+        )
+    if style is None:
+        if backend == "auto":
+            backend = "pyvista" if ndim == 3 else "matplotlib"
+        return backend, get_patch_style(backend)
+    inferred = "matplotlib" if isinstance(style, MplPatchStyle) else "pyvista"
+    if backend not in ("auto", inferred):
+        raise ValueError(
+            f"style is a {type(style).__name__}, a {inferred} style, but "
+            f"backend={backend!r}: pass a {backend} style, or leave backend='auto' to "
+            "plot with the style's backend"
+        )
+    return inferred, style
