@@ -110,6 +110,11 @@ void register_SweepConfig(py::module_& m)
       "CROSS, GALERKIN: certify the converged solve with one exact transport "
       "solve of every group set (see SweepDriver.certification_error). The "
       "kept low-rank angular flux is the one from before it.")
+    .def_readwrite("stop_on_sampler_failure",
+      &SweepConfig::stop_on_sampler_failure,
+      "CROSS, GALERKIN: raise (RuntimeError) when a sampled transport solve "
+      "ends without meeting its tolerance, instead of using its unconverged "
+      "approximation (default False).")
     .def_readwrite("local_tol", &SweepConfig::local_tol)
     .def_readwrite("local_restart", &SweepConfig::local_restart)
     .def_readwrite("local_max_iter", &SweepConfig::local_max_iter)

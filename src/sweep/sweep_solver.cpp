@@ -10,6 +10,11 @@ constexpr double SOLUTION_TT_EPS = 1e-14;
 /// Largest spectral-radius estimate used by rho_safety (the target stays
 /// positive).
 constexpr double RHO_CAP = 0.999;
+/// Outers over which rho_safety takes the geometric mean of the ratios of
+/// successive changes, (e_k / e_{k-w})^(1/w): one ratio is noisy (inexact
+/// inners make it jump), and the largest of them let a single noisy ratio
+/// above 1 block convergence for the whole window at a noise floor.
+constexpr size_t RHO_WINDOW = 3;
 
 } // namespace
 
@@ -200,9 +205,20 @@ void SweepSolver::outer_iterations(double k_tol)
     errors_.push_back(error);
     const double rho = previous_error > 0 ? error / previous_error : 0.0;
     previous_error = error;
-    double target = config_.tol;
-    if (config_.rho_safety)
-      target *= (1.0 - std::min(rho, RHO_CAP));
+    // rho_safety: the change e of a geometric iteration with ratio rho
+    // underestimates its error by 1 / (1 - rho); with the geometric mean of
+    // the ratios over the last RHO_WINDOW outers, applied to the flux and to k
+    double rho_hat = 0.0;
+    if (errors_.size() >= 2) {
+      const size_t w = std::min(RHO_WINDOW, errors_.size() - 1);
+      const double first = errors_[errors_.size() - 1 - w];
+      if (first > 0 && errors_.back() > 0)
+        rho_hat =
+          std::pow(errors_.back() / first, 1.0 / static_cast<double>(w));
+    }
+    const double safety =
+      config_.rho_safety ? 1.0 - std::min(rho_hat, RHO_CAP) : 1.0;
+    const double target = config_.tol * safety;
 
     if (verbose) {
       std::cout << "-- outer (" << it << "): ";
@@ -212,7 +228,7 @@ void SweepSolver::outer_iterations(double k_tol)
                   << k_error << ", ";
       std::cout << "scalar flux error = " << std::scientific
                 << std::setprecision(4) << error << ", rho = " << std::fixed
-                << std::setprecision(4) << rho
+                << std::setprecision(4) << rho << ", rho_hat = " << rho_hat
                 << ", group-set sweeps = " << outer_sweeps_.back()
                 << ", inner tol = " << std::scientific << std::setprecision(1)
                 << inner_tol << std::fixed
@@ -233,7 +249,7 @@ void SweepSolver::outer_iterations(double k_tol)
         std::chrono::duration<double>(std::chrono::steady_clock::now() - c0)
           .count();
     }
-    const bool k_ok = !eigenvalue_mode_ || k_error < k_tol;
+    const bool k_ok = !eigenvalue_mode_ || k_error < k_tol * safety;
     // With inner_forcing, an outer after a large change is solved loosely
     // (a single sweep may meet it), so its small change measures the inner
     // work, not the error: accept convergence only after an outer solved at

@@ -1,5 +1,6 @@
 // SweepSolver: Sweep tasks, fiber sweeps and the cross transport.
 #include "ttnte/sweep/sweep_driver.hpp"
+#include <sstream>
 
 namespace ttnte::sweep {
 
@@ -381,6 +382,16 @@ void SweepSolver::sampled_group_set(size_t s)
   // Run until its stopping test accepts; every fiber it needs is swept
   // through the sweep callback (sweep_fibers)
   sampler.run();
+  if (config_.stop_on_sampler_failure && !sampler.converged()) {
+    std::ostringstream msg;
+    msg << "Group set " << s << ": the sampled transport solve did not meet "
+        << "its tolerance " << sampler.tolerance() << " (error estimate "
+        << sampler.error() << ", ranks";
+    for (int64_t r : sampler.ranks())
+      msg << " " << r;
+    msg << ")";
+    throw utils::runtime_error(ctx("sampled_group_set"), msg.str());
+  }
 
   auto t0 = std::chrono::steady_clock::now();
   auto lap = [&](const char* phase) {

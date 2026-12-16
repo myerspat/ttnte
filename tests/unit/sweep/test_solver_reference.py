@@ -157,3 +157,25 @@ def test_inner_forcing_no_false_convergence(inner_tol):
     assert errors[-1] < tol
     assert len(errors) >= 2
     assert forcing * min(errors[-2], 1.0) <= max(tol, inner_tol) + 1e-15
+
+
+def test_rho_safety_applies_to_k():
+    """rho_safety scales both stopping tests by 1 - rho_hat, rho_hat the geometric mean
+    of the ratios of successive flux changes over the last three outers: at the stop,
+    the last k change and flux change meet k_tol (1 - rho_hat) and tol (1 - rho_hat)."""
+    torch.set_default_dtype(torch.float64)
+    fills, xs = kaist(problem="2B", device=CPU, dtype=torch.float64)
+    tol, k_tol = 1e-3, 1e-4
+    sw = IGASweepDriver2D(_mesh(fills[2]), xs, mpi_context)
+    sw.setup(
+        _qset(),
+        SweepConfig(tol=tol, max_iter=1000, verbose=False, inner_forcing=0.1),
+    )
+    sw.solve_eigenvalue(k_tol)
+    assert sw.converged
+    e, k = list(sw.errors), list(sw.k_history)
+    w = min(3, len(e) - 1)
+    rho_hat = (e[-1] / e[-1 - w]) ** (1.0 / w)
+    safety = 1.0 - min(rho_hat, 0.999)
+    assert e[-1] < tol * safety
+    assert abs(k[-1] - k[-2]) < k_tol * safety

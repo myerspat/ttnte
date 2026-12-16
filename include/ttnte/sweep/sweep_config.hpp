@@ -184,9 +184,13 @@ struct SweepConfig {
   double tol = 1e-6;
   /// Maximum number of outer iterations.
   int64_t max_iter = 1000;
-  /// Scale the stopping test by (1 - rho), rho being the estimated spectral
-  /// radius, so slowly converging iterations are not mistaken for converged
-  /// ones (OpenSn's criterion).
+  /// Scale the stopping tests of the flux and of k by (1 - rho), rho being
+  /// the estimated spectral radius (the geometric mean of the ratios of
+  /// successive flux changes over the last three outers, capped at 0.999), so
+  /// slowly converging iterations are not mistaken for converged ones (OpenSn's
+  /// criterion, there for the flux only). An iteration whose changes stop
+  /// shrinking (rho near 1, e.g. at a truncation noise floor) does not
+  /// converge.
   bool rho_safety = true;
   /// Faces whose upwind integral is below this fraction of the face area
   /// carry no sweep dependency for a direction.
@@ -231,6 +235,13 @@ struct SweepConfig {
   /// is the one from before it, so get_angular_flux() differs from the
   /// certified moments by the certification error.
   bool certify = false;
+  /// CROSS, GALERKIN: stop the solve with an error when a sampled transport
+  /// solve ends without meeting its tolerance (the cross out of passes,
+  /// CrossConfig::max_sweeps, or stalled), instead of using its unconverged
+  /// approximation. An unconverged approximation is as far off as the pass
+  /// budget left it, so the iteration around it stalls at that error; off by
+  /// default (the approximation is used, its RunRecord::converged false).
+  bool stop_on_sampler_failure = false;
   /// One thread and no cross-rank traces: run the full sweep's chunks in a
   /// fixed order (one task) instead of through the task graph, so the
   /// moments are added in a fixed order and the sweep is reproducible
