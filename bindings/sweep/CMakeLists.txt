@@ -14,6 +14,7 @@ set(SWEEP_SRC_REL
     sweep_solver.cpp
     sweep_solver_setup.cpp
     sweep_solver_tasks.cpp
+    sweep_solver_weights.cpp
     sweep_solver_within.cpp)
 
 # Define the directory paths (Use local variables here, then push if needed)

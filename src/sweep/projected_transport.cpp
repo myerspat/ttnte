@@ -1406,8 +1406,11 @@ torch::Tensor ProjectedTransport::solver_moments() const
   auto phi = torch::zeros({num_moments_, num_groups_, num_space_}, F64);
   for (size_t u = 0; u < S.patches_.size(); u++) {
     const auto& P = S.patches_[u];
+    // Physical moments (the solver stores them weighted)
+    auto physical = P.moments.clone().contiguous();
+    S.weight_moments(P, physical, groups_, true);
     phi.narrow(2, S.fiber_offsets_[u], P.disc->num_dofs())
-      .copy_(P.moments.index_select(1, group_index));
+      .copy_(physical.index_select(1, group_index));
   }
   return phi;
 }

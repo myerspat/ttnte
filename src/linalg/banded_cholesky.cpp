@@ -29,6 +29,13 @@ void cholesky_apply_upper(const double* ab, int64_t n, int64_t kd, double* x)
   dtbmv_("L", "T", "N", &m, &k, ab, &ld, x, &one, 1, 1, 1);
 }
 
+void cholesky_apply_lower(const double* ab, int64_t n, int64_t kd, double* x)
+{
+  const int m = static_cast<int>(n), k = static_cast<int>(kd), ld = k + 1,
+            one = 1;
+  dtbmv_("L", "N", "N", &m, &k, ab, &ld, x, &one, 1, 1, 1);
+}
+
 void cholesky_solve_upper(const double* ab, int64_t n, int64_t kd, double* b)
 {
   const int m = static_cast<int>(n), k = static_cast<int>(kd), ld = k + 1,

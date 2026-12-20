@@ -107,6 +107,9 @@ private:
     /// number of dofs of its face.
     int remote_rank = -1;
     int64_t neighbor_face_dofs = 0;
+    /// INTERNAL, remote neighbor: index of the interface among those shared
+    /// with remote_rank (the same on both ranks; set by build_dag()).
+    int64_t pair_index = -1;
     /// INTERNAL: (Nf) neighbor-face index of each of this face's dofs
     /// (conforming interfaces).
     torch::Tensor trace_map;
@@ -159,6 +162,17 @@ private:
     /// otherwise).
     std::vector<torch::Tensor> ghost_current;
     std::vector<torch::Tensor> ghost_previous;
+    /// Weighted moments (convergence norms are plain Euclidean norms of
+    /// them): moments, moments_next, krylov_moments and pass_moments hold
+    /// z_{m,g} = L^T phi_{m,g} / sqrt(du_g), L the lower Cholesky factor of
+    /// the patch mass matrix (mass_factor) and du_g the lethargy width (1
+    /// without group boundaries), so ||z||_2 is the L2 norm of phi in space
+    /// and per unit lethargy in energy. A sweep accumulates physical moments
+    /// into moments_next and weights them once when it ends
+    /// (weight_moments_next); the sources are formed from z directly
+    /// (transfer_source with the factor); get_scalar_flux() and
+    /// get_moments() unweight on request. source_moments are loads (dual)
+    /// and the traces stay physical (the kernel reads them).
     /// (num_moments, G, N) moments, the moments being accumulated by the
     /// running sweep, and the scattering + external source moments.
     torch::Tensor moments;
@@ -170,6 +184,21 @@ private:
     torch::Tensor pass_moments;
     /// (N_Omega, G, N) angular flux, if stored.
     torch::Tensor psi;
+    /// (N, kd + 1) lower band Cholesky factor L of the mass matrix (M =
+    /// L L^T), its kd, and L^{-1} b (b the basis integrals) for the fission
+    /// production of weighted moments.
+    torch::Tensor mass_factor;
+    int64_t mass_kd = 0;
+    torch::Tensor weighted_basis_integral;
+    /// Per face read by a delayed block (own traces): the upper Cholesky
+    /// factor U_f (Nf, Nf) of the face mass matrix, M_f = U_f^T U_f, which
+    /// weights the lagged traces (undefined elsewhere).
+    std::vector<torch::Tensor> face_factor;
+    /// Per face with a remote neighbor: the upper Cholesky factor of the
+    /// neighbor face's mass matrix (Nf_neighbor, Nf_neighbor), received from
+    /// its rank at setup, which weights the ghost traces (undefined
+    /// elsewhere).
+    std::vector<torch::Tensor> ghost_factor;
     /// Kronecker-sum solver (SYLVESTER on an affine patch), or null.
     KroneckerSolver::Ptr kronecker;
     /// Partially separable solver (SYLVESTER on an extruded patch), or null.
@@ -238,10 +267,6 @@ private:
   /// its upstream ones), built on first use by chunk_order(); cleared by
   /// build_unit_templates() (setup).
   std::vector<std::vector<size_t>> chunk_orders_;
-  /// Per local patch, the lower band (n_P, kd + 1) of its mass matrix,
-  /// built on the first sampling_problem() after setup and shared (read only)
-  /// by every group set's problem.
-  std::vector<torch::Tensor> mass_bands_;
   std::unordered_map<int64_t, size_t> gid_to_local_;
   SweepGraph::Ptr graph_;
   /// Directions of each angle set and groups of each group set as plain
@@ -717,12 +742,62 @@ private:
   /// @return Group-set sweeps used.
   int64_t group_set_pass();
 
-  /// @return The scalar flux (moment 0) of every unit, concatenated.
-  std::vector<double> scalar_flux_snapshot() const;
+  /// @brief The iterate the convergence tests compare: the weighted
+  /// moments of orders <= convergence_order of every unit (concatenated) and,
+  /// with converge_traces, the weighted lagged traces of every delayed block.
+  struct Snapshot {
+    std::vector<double> moments;
+    std::vector<double> traces;
+  };
+  /// @param groups The groups to take (all when empty).
+  /// @param current_traces Take the traces from the current buffers (the
+  /// ones the last sweep wrote) rather than the previous (the ones it read,
+  /// which hold the iterate's traces: GMRES unpacks into them and a commit
+  /// copies into them, so the outer test and certification read these).
+  /// @param from_next Take the moments from moments_next (the last
+  /// transport solve's, before commit) rather than moments.
+  Snapshot snapshot(const std::vector<int64_t>& groups, bool current_traces,
+    bool from_next = false) const;
+  /// @return max(||dz|| / ||z||, ||dy|| / ||y||): the relative L2 changes of
+  /// the moments and (if converge_traces and there are lagged traces) of the
+  /// traces between two snapshots, each relative to `ref`'s new (`a`) or
+  /// old (`b`) norm.
+  double change(
+    const Snapshot& a, const Snapshot& b, bool relative_to_old) const;
 
-  /// @return ||phi - old|| / ||denominator|| over the scalar flux.
-  double scalar_flux_change(
-    const std::vector<double>& old, bool relative_to_old) const;
+  /// @brief Energy factors: 1 / sqrt(du_g) (weight) and sqrt(du_g)
+  /// (unweight) per group, 1 without group boundaries.
+  std::vector<double> energy_weight_;
+  std::vector<double> energy_unweight_;
+  /// @brief Factor the mass matrices and faces, and set the energy factors
+  /// (setup, after the trace buffers).
+  void build_weights();
+  /// @brief z <- L^T phi / sqrt(du) (weight) or phi <- sqrt(du) L^{-T} z
+  /// (unweight) in place, for the moments `t` ((M, G, N)) of unit `P` at
+  /// `groups` (all when empty).
+  void weight_moments(const PatchState& P, torch::Tensor& t,
+    const std::vector<int64_t>& groups, bool unweight) const;
+  /// @brief Weight the set's moments in moments_next (end of a transport
+  /// solve, exact or sampled).
+  void weight_moments_next(size_t s);
+  /// @brief Weight (y = sqrt(w_d) U_f t / sqrt(du_g)) or unweight one
+  /// lagged trace vector of length Nf of block `blk` in place.
+  void weight_trace(const DelayedBlock& blk, int64_t d, int64_t g, double* t,
+    bool unweight) const;
+  /// @brief A patch's angular flux (directions, |groups|, N) weighted,
+  /// sqrt(w_d) L^T psi / sqrt(du_g), so that its Frobenius norm is the L2
+  /// norm (or back with `unweight`); a copy.
+  torch::Tensor weight_psi(size_t local, torch::Tensor psi,
+    const std::vector<int64_t>& groups, bool unweight) const;
+  /// @brief The same for an angular-flux State of patch `local` (TT or
+  /// dense, any grouping of polar, azimuthal, energy and a single space index
+  /// into cores; separate angle cores need a product quadrature) over
+  /// `groups` (its energy index).
+  linalg::State weight_state(const linalg::State& state, size_t local,
+    const std::vector<int64_t>& groups, bool unweight) const;
+  /// @return rho_hat, the geometric mean of the ratios of the last
+  /// RHO_WINDOW changes of `history` (0 with fewer than two).
+  static double rho_estimate(const std::vector<double>& history);
 
   /// @return Total fission production of the current flux.
   double fission_production() const;
@@ -856,7 +931,7 @@ public:
 
   /// @brief The sampled-transport problem of group set `s`: sizes, weights,
   /// harmonics, initial directions, patch layout, the data of every
-  /// weighting factor (mass bands, the set's lethargy widths, if the cross
+  /// weighting factor (mass factors, the set's lethargy widths, if the cross
   /// sections carry group boundaries) and the sweep oracle at the set's
   /// groups (set-local indices). What each sampler and its FiberStore are
   /// built from.
@@ -959,14 +1034,15 @@ public:
     return make_solution(true);
   }
 
-  /// @return The scalar flux of a patch, shape (*ctrlpts_grid, G).
-  torch::Tensor get_scalar_flux(int64_t gid) const;
+  /// @return The scalar flux of a patch, shape (*ctrlpts_grid, G):
+  /// physical, or with `weighted` the solver's own weighted coordinates
+  /// (L^T phi / sqrt(du), see PatchState), whose Euclidean norm is the L2
+  /// norm the convergence tests use.
+  torch::Tensor get_scalar_flux(int64_t gid, bool weighted = false) const;
 
-  /// @return The flux moments of a patch, shape (num_moments, G, N).
-  const torch::Tensor& get_moments(int64_t gid) const
-  {
-    return patches_.at(gid_to_local_.at(gid)).moments;
-  }
+  /// @return The flux moments of a patch, shape (num_moments, G, N):
+  /// physical (a copy), or with `weighted` the stored weighted moments.
+  torch::Tensor get_moments(int64_t gid, bool weighted = false) const;
 
   /// @return The angular flux of a patch in the solver's own form: the full
   /// sweep's dense State (a view of its buffer, valid until the next solve),
@@ -974,7 +1050,7 @@ public:
   /// @throws std::runtime_error If no angular flux is kept
   /// (store_angular_flux, or the samplers' keep_angular_flux), or a sampled
   /// solve has several group sets (get_angular_flux(gid, set)).
-  linalg::State get_angular_flux(int64_t gid) const;
+  linalg::State get_angular_flux(int64_t gid, bool weighted = false) const;
 
   /// @return The number of angular-flux States per patch: one per group set
   /// for sampled transport, one (every group, dense) for the full sweep.
@@ -999,12 +1075,14 @@ public:
 
   /// @return Group set `set`'s angular flux of a patch (sampled transport:
   /// that set's sampler; the full sweep: set 0 only, every group).
-  linalg::State get_angular_flux(int64_t gid, size_t set) const;
+  linalg::State get_angular_flux(
+    int64_t gid, size_t set, bool weighted = false) const;
 
   /// @return The angular flux of a patch as a dense tensor in the TT core
   /// order, (*angular_modes, *ctrlpts_grid, G): the explicit dense
   /// conversion (sampled transport: every group set evaluated).
-  torch::Tensor get_dense_angular_flux(int64_t gid) const;
+  torch::Tensor get_dense_angular_flux(
+    int64_t gid, bool weighted = false) const;
 
   /// @return The factored angular mode sizes (TT core order).
   std::vector<int64_t> angular_modes() const;

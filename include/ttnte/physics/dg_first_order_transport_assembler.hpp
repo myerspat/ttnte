@@ -360,9 +360,19 @@ public:
     PatchBalance result;
     result.gid = this->block_->get_gid();
 
-    result.absorption = reduce(torch::diag(material.get_absorption()), psi);
-    result.scatter_out = reduce(
-      torch::diag(material.get_total() - material.get_absorption()), psi);
+    // Removal as the transport equation has it: sigma_t phi out, the l = 0
+    // scattering matrix back in. Scatter-out is the matrix's column sum (all
+    // scattering out of each source group, [to, from]) and absorption the
+    // rest of sigma_t, not the material's own absorption: cross-section
+    // libraries can carry sigma_a != sigma_t - sum_g' sigma_s0(g -> g') (VERA
+    // Problem 1's cladding by 1e-3 of sigma_t, 2026-12-19), which the solve
+    // never uses and which would show as a spurious imbalance (1.4e-4 there,
+    // against 3e-13 for the converged reference)
+    const auto out_scatter =
+      material.get_scatter_gtg().narrow(0, 0, 1).squeeze(0).sum(0);
+    result.absorption =
+      reduce(torch::diag(material.get_total() - out_scatter), psi);
+    result.scatter_out = reduce(torch::diag(out_scatter), psi);
     result.scatter_in =
       reduce(material.get_scatter_gtg().narrow(0, 0, 1).squeeze(0), psi);
     result.fission_source =

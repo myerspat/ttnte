@@ -31,6 +31,8 @@ void SweepSolver::compute_source(
       for (int64_t g : groups)
         std::fill(out + (m * G + g) * N, out + (m * G + g + 1) * N, 0.0);
 
+    // The moments are weighted: sources from them through the mass factor
+    const double* factor = P.mass_factor.template data_ptr<double>();
     const bool scatters = P.scatter.defined();
     const double* sigma_s =
       scatters ? P.scatter.template data_ptr<double>() : nullptr;
@@ -50,14 +52,16 @@ void SweepSolver::compute_source(
         const auto& other = jacobi ? P.pass_moments : P.moments;
         transfer_source(view, sigma_s, L, moment_order_raw_.data(), M, G,
           other.template data_ptr<double>(), 1.0, groups.data(), ng,
-          group_complements_[s].data(), out, scratch);
+          group_complements_[s].data(), out, scratch, factor, P.mass_kd,
+          energy_unweight_.data());
       }
     }
     if (within != Within::NONE && scatters) {
       const auto& phi = within == Within::KRYLOV ? P.krylov_moments : P.moments;
       transfer_source(view, sigma_s, L, moment_order_raw_.data(), M, G,
         phi.template data_ptr<double>(), 1.0, groups.data(), ng,
-        group_masks_[s].data(), out, scratch);
+        group_masks_[s].data(), out, scratch, factor, P.mass_kd,
+        energy_unweight_.data());
     }
   });
 }
@@ -125,9 +129,11 @@ void SweepSolver::pack(
     const auto& buf = delayed_buffer(blk, from_current);
     const int64_t Nf = buf.size(2);
     const double* t = buf.template data_ptr<double>();
+    // Weighted (L2) traces: the Krylov vector's norm is the L2 norm
     for (int64_t d : blk.directions)
       for (int64_t g : groups) {
         std::copy(t + (d * G + g) * Nf, t + (d * G + g + 1) * Nf, x);
+        weight_trace(blk, d, g, x, false);
         x += Nf;
       }
   }
@@ -154,7 +160,9 @@ void SweepSolver::unpack(size_t s, const double* x, bool to_krylov)
     double* t = buf.template data_ptr<double>();
     for (int64_t d : blk.directions)
       for (int64_t g : groups) {
-        std::copy(x, x + Nf, t + (d * G + g) * Nf);
+        double* dst = t + (d * G + g) * Nf;
+        std::copy(x, x + Nf, dst);
+        weight_trace(blk, d, g, dst, true);
         x += Nf;
       }
   }
@@ -188,8 +196,8 @@ double SweepSolver::inner_tolerance() const
     config_.inner_tol > 0 ? config_.inner_tol : 0.1 * config_.tol;
   if (config_.inner_forcing <= 0)
     return floor;
-  const double change = errors_.empty() ? 1.0 : std::min(errors_.back(), 1.0);
-  return std::max(floor, config_.inner_forcing * change);
+  const double last = errors_.empty() ? 1.0 : std::min(errors_.back(), 1.0);
+  return std::max(floor, config_.inner_forcing * last);
 }
 
 double SweepSolver::global_dot(const std::vector<double>& a,
@@ -459,10 +467,12 @@ double SweepSolver::global_tolerance_scale(size_t s) const
     if (P.fission.defined()) {
       // Fission production of all groups' flux, and of the set's
       const double* F = P.fission.template data_ptr<double>();
-      const double* bi = P.disc->basis_integral().template data_ptr<double>();
-      prod_all += transfer_total(P.disc->view(), F, num_groups_, m, bi);
+      const double* bi = P.weighted_basis_integral.template data_ptr<double>();
+      const double* e = energy_unweight_.data();
+      prod_all +=
+        transfer_total(P.disc->view(), F, num_groups_, m, bi, nullptr, e);
       prod_set +=
-        transfer_total(P.disc->view(), F, num_groups_, m, bi, in_set.data());
+        transfer_total(P.disc->view(), F, num_groups_, m, bi, in_set.data(), e);
     }
   }
   all = global_sum(all);
@@ -519,36 +529,34 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
     // (reached as the change falls to tol: the converged accuracy is the
     // unrelaxed one) and at most sampling_max_tol (the first sweep, no change
     // yet). Only sampled transport reads sampling_tol_
-    double change = std::numeric_limits<double>::infinity();
+    double delta = std::numeric_limits<double>::infinity();
     bool stopped = false;
+    // With rho_safety the target is (1 - rho) tol, rho estimated from this
+    // solve's changes (rho_estimate), as for the outer iteration
+    std::vector<double> history;
+    double target = tol;
     for (int64_t it = 0; it < config_.inner_max_iter; it++) {
-      double num = 0.0, den = 0.0;
       sampling_tol_ =
         config_.sampling_relax
           ? std::min(config_.sampling_max_tol,
-              std::max(tol_min, config_.sampling_inner_factor * change))
+              std::max(tol_min, config_.sampling_inner_factor * delta))
           : tol_min;
       compute_source(s, Within::MOMENTS, true, jacobi);
       transport_group_set(s);
-      for (const auto& P : patches_) {
-        const int64_t N = P.disc->num_dofs();
-        const double* a = P.moments.template data_ptr<double>();
-        const double* b = P.moments_next.template data_ptr<double>();
-        for (int64_t g : groups)
-          for (int64_t i = g * N; i < (g + 1) * N; i++) {
-            num += (b[i] - a[i]) * (b[i] - a[i]);
-            den += b[i] * b[i];
-          }
-      }
+      // The relative L2 change of the set's moments and lagged traces:
+      // moments_next and the current traces (this sweep's) against moments
+      // and the previous traces (the ones it read), before the commit
+      const auto now = snapshot(groups, true, true);
+      const auto before = snapshot(groups, false, false);
       commit_group_set(s);
-      num = global_sum(num);
-      den = global_sum(den);
-      change = den == 0.0 ? 0.0 : std::sqrt(num / den);
-      report_progress(s, it + 1, change, "Richardson");
+      delta = change(now, before, false);
+      history.push_back(delta);
+      target = config_.rho_safety ? tol * (1.0 - rho_estimate(history)) : tol;
+      report_progress(s, it + 1, delta, "Richardson");
       // A sampler iterating on a representation the moments do not show
       // (Han et al.'s DEIM inner loop) holds the stop until it is settled
-      if (den == 0.0 ||
-          (change < tol && samplers_settled(static_cast<int64_t>(s)))) {
+      if (delta == 0.0 ||
+          (delta < target && samplers_settled(static_cast<int64_t>(s)))) {
         stopped = true;
         break;
       }
@@ -556,7 +564,7 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
     // Out of inner iterations with the moments within tolerance: only an
     // unsettled sampler (a DEIM stage awaiting its angular update) held the
     // stop, which a failed solve would otherwise not show
-    if (!stopped && change < tol && config_.verbose && comm_.rank() == 0)
+    if (!stopped && delta < target && config_.verbose && comm_.rank() == 0)
       std::cout << "-- warning: within-group-set Richardson (set " << s
                 << ") reached inner_max_iter (" << config_.inner_max_iter
                 << ") with the change within tolerance but a sampler not "

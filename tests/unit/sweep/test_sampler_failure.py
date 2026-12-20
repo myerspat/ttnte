@@ -11,7 +11,7 @@ from .problems import BUILDERS, driver, quadrature
 G = 3
 
 
-def _solve(stop: bool):
+def _setup(stop: bool):
     mesh, xs = BUILDERS[1](G, True)
     sw = driver(1, mesh, xs)
     cfg = SweepConfig(
@@ -22,13 +22,22 @@ def _solve(stop: bool):
     cfg.cross.holdout_factor = 1e-12
     cfg.stop_on_sampler_failure = stop
     sw.setup(quadrature(1), cfg)
+    return sw
+
+
+def _solve(stop: bool):
+    sw = _setup(stop)
     sw.solve_fixed_source()
     return sw
 
 
 def test_unconverged_sampler_raises_when_asked():
+    sw = _setup(True)
     with pytest.raises(RuntimeError, match="did not meet its tolerance"):
-        _solve(True)
+        sw.solve_fixed_source()
+    # The failed solve's record is kept for diagnosis
+    records = sw.sampling_records
+    assert records and not records[-1].converged
 
 
 def test_unconverged_sampler_is_used_by_default():

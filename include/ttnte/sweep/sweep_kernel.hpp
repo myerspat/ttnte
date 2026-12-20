@@ -203,18 +203,27 @@ void unit_residual(const UnitSweep& unit, const SweepBlock& block,
 /// for all.
 /// @param out (num_moments, G, N) accumulated output.
 /// @param scratch Reused scratch (resized as needed).
+/// @param factor Lower band (N, kd + 1) Cholesky factor L of the mass
+/// matrix (M = L L^T), or nullptr. With it the moments are the weighted
+/// ones of the sweep solver, z_g = L^T phi_g / sqrt(du_g), and the load
+/// M t = L (L^T t) is formed from them as L sum_g' T_{g,g'} sqrt(du_g') z_g'
+/// (group_scale = sqrt(du), nullptr for 1); without it, M t from phi.
 void transfer_source(const KernelView& view, const double* transfer,
   int64_t num_orders, const int64_t* moment_order, int64_t num_moments,
   int64_t num_groups, const double* moments, double scale,
   const int64_t* dest_groups, int64_t num_dest, const uint8_t* source_mask,
-  double* out, std::vector<double>& scratch);
+  double* out, std::vector<double>& scratch, const double* factor = nullptr,
+  int64_t kd = 0, const double* group_scale = nullptr);
 
 /// @return Total production sum_{g,v} (T phi_0)_{g,v} of an order-0
 /// transfer (the fission production of one unit; k for a unit-normalized
 /// fission source).
 /// @param source_mask Optional (G): count only the source groups set in it.
+/// @param group_scale Optional (G) factor of each group's integral: with
+/// weighted moments z_g and basis_integral = L^{-1} b (b the basis
+/// integrals), b^T phi_g = sqrt(du_g) (L^{-1} b)^T z_g, so sqrt(du).
 double transfer_total(const KernelView& view, const double* transfer,
   int64_t num_groups, const double* scalar_flux, const double* basis_integral,
-  const uint8_t* source_mask = nullptr);
+  const uint8_t* source_mask = nullptr, const double* group_scale = nullptr);
 
 } // namespace ttnte::sweep

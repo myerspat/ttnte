@@ -19,6 +19,8 @@ int64_t cholesky_factor(double* ab, int64_t n, int64_t kd);
 /// @brief x <- L^T x with the factor of cholesky_factor().
 void cholesky_apply_upper(const double* ab, int64_t n, int64_t kd, double* x);
 
+/// @brief x <- L x with the factor of cholesky_factor().
+void cholesky_apply_lower(const double* ab, int64_t n, int64_t kd, double* x);
 /// @brief Solve L^T x = b in place (b is overwritten with x).
 void cholesky_solve_upper(const double* ab, int64_t n, int64_t kd, double* b);
 

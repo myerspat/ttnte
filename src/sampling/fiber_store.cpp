@@ -38,6 +38,10 @@ FiberStore::FiberStore(SamplingProblem problem, Weighting weighting)
     if (!P.mass_bands.empty() && P.mass_bands.size() != P.patch_offsets.size())
       throw utils::runtime_error(
         ctx("FiberStore"), "mass_bands must have one band per patch");
+    if (!P.mass_factors.empty() &&
+        P.mass_factors.size() != P.patch_offsets.size())
+      throw utils::runtime_error(
+        ctx("FiberStore"), "mass_factors must have one factor per patch");
     for (size_t q = 0; q < P.patch_offsets.size(); q++) {
       const int64_t end =
         q + 1 < P.patch_offsets.size() ? P.patch_offsets[q + 1] : P.num_space;
@@ -49,12 +53,13 @@ FiberStore::FiberStore(SamplingProblem problem, Weighting weighting)
           ctx("FiberStore"), "Patch " + std::to_string(q) +
                                ": offsets and control-point shape disagree");
       }
-      if (!P.mass_bands.empty() &&
-          (P.mass_bands[q].dim() != 2 || P.mass_bands[q].size(0) != n)) {
-        throw utils::runtime_error(
-          ctx("FiberStore"), "Patch " + std::to_string(q) +
-                               ": its mass band needs one row per dof");
-      }
+      for (const auto* bands : {&P.mass_bands, &P.mass_factors})
+        if (!bands->empty() &&
+            ((*bands)[q].dim() != 2 || (*bands)[q].size(0) != n)) {
+          throw utils::runtime_error(
+            ctx("FiberStore"), "Patch " + std::to_string(q) +
+                                 ": its mass band needs one row per dof");
+        }
     }
   }
 
@@ -85,13 +90,20 @@ FiberStore::FiberStore(SamplingProblem problem, Weighting weighting)
     weighting_.energy = true;
   }
   if (weighting.space) {
-    for (const auto& band : P.mass_bands) {
-      auto factor = band.to(torch::kFloat64).clone().contiguous();
-      const int64_t kd = factor.size(1) - 1;
-      if (linalg::banded::cholesky_factor(
-            factor.data_ptr<double>(), factor.size(0), kd) != 0) {
-        throw utils::runtime_error(
-          ctx("FiberStore"), "A patch mass matrix is not positive definite");
+    // Factors given (shared, read only) or factored here from the bands
+    const bool factored = !P.mass_factors.empty();
+    for (const auto& band : factored ? P.mass_factors : P.mass_bands) {
+      const int64_t kd = band.size(1) - 1;
+      torch::Tensor factor;
+      if (factored) {
+        factor = band.to(torch::kFloat64).contiguous();
+      } else {
+        factor = band.to(torch::kFloat64).clone().contiguous();
+        if (linalg::banded::cholesky_factor(
+              factor.data_ptr<double>(), factor.size(0), kd) != 0) {
+          throw utils::runtime_error(
+            ctx("FiberStore"), "A patch mass matrix is not positive definite");
+        }
       }
       mass_factors_.push_back(factor);
       mass_kd_.push_back(kd);

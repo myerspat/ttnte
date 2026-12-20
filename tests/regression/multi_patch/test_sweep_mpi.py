@@ -141,6 +141,40 @@ def test_fixed_source_fdg_cyclic_cut(num_threads):
 
 
 @pytest.mark.mpi(min_size=2)
+def test_ghost_traces_are_l2_weighted():
+    """converge_traces with lagged edges across ranks: a ghost trace (the remote
+    neighbor's face dofs) is weighted by that face's mass factor, received from its
+    rank at setup, exactly as the same trace is weighted on one rank, so the
+    iterations report the same changes (the iterates are the same)."""
+    torch.set_default_dtype(torch.float64)
+    fills, xs = _xs()
+    qset = _qset(4)
+    kw = dict(
+        tol=1e-15,
+        max_iter=6,
+        verbose=False,
+        local_solver=LocalSolverType.DENSE_LU,
+        inner_solver=InnerSolver.RICHARDSON,
+        inner_max_iter=1,
+        converge_traces=True,
+    )
+    errors = {}
+    for serial in (True, False):
+        mesh = _quarter_circle(fills, 2, True)
+        sweeper = IGASweepDriver2D(mesh, xs, mpi_context, serial=serial)
+        if not serial:
+            sweeper.set_partition(_round_robin(mesh))
+        sweeper.setup(qset, SweepConfig(**kw))
+        sweeper.solve_fixed_source()
+        if serial:
+            assert sweeper.graph.num_weight_lagged + sweeper.graph.num_cycle_lagged > 0
+        errors[serial] = list(sweeper.errors)
+    a, b = torch.tensor(errors[False]), torch.tensor(errors[True])
+    assert len(a) == len(b) == 6
+    assert ((a - b).abs() / b).max() < 1e-10
+
+
+@pytest.mark.mpi(min_size=2)
 @pytest.mark.parametrize(
     "kw",
     [

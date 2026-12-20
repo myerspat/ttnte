@@ -383,6 +383,9 @@ void SweepSolver::sampled_group_set(size_t s)
   // through the sweep callback (sweep_fibers)
   sampler.run();
   if (config_.stop_on_sampler_failure && !sampler.converged()) {
+    // Keep the failed solve's record (its passes and hold-out errors) for
+    // diagnosis: get_sampling_records() ends with it after the throw
+    sampling_records_.push_back(sampler.record());
     std::ostringstream msg;
     msg << "Group set " << s << ": the sampled transport solve did not meet "
         << "its tolerance " << sampler.tolerance() << " (error estimate "
@@ -418,6 +421,8 @@ void SweepSolver::sampled_group_set(size_t s)
         std::copy(src, src + N, dst + (m * G + groups[bg]) * N);
       }
   }
+  // The solver's weighted coordinates (PatchState::moments)
+  weight_moments_next(s);
   lap("moments");
 
   // 2. Lagged traces. The next transport solve reads every lagged edge
@@ -567,6 +572,10 @@ void SweepSolver::sweep_group_set(size_t s)
   dag_nanoseconds_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now() - t0)
                         .count();
+
+  // The tasks accumulated physical moments: into the solver's weighted
+  // coordinates once (PatchState::moments)
+  weight_moments_next(s);
 
   // One transport solve, |set| / G sweeps of the whole problem
   group_set_sweeps_++;

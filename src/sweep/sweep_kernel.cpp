@@ -1,4 +1,5 @@
 #include "ttnte/sweep/sweep_kernel.hpp"
+#include "ttnte/linalg/banded_cholesky.hpp"
 #include "ttnte/linalg/banded_lu.hpp"
 #include "ttnte/linalg/dense_lu.hpp"
 #include "ttnte/utils/exception.hpp"
@@ -358,7 +359,8 @@ void transfer_source(const KernelView& view, const double* transfer,
   int64_t num_orders, const int64_t* moment_order, int64_t num_moments,
   int64_t num_groups, const double* moments, double scale,
   const int64_t* dest_groups, int64_t num_dest, const uint8_t* source_mask,
-  double* out, std::vector<double>& scratch)
+  double* out, std::vector<double>& scratch, const double* factor, int64_t kd,
+  const double* group_scale)
 {
   const int64_t N = view.num_dofs;
   const int64_t G = num_groups;
@@ -381,15 +383,22 @@ void transfer_source(const KernelView& view, const double* transfer,
         if (c == 0.0 || (source_mask && !source_mask[gp]))
           continue;
         any = true;
-        const double sc = scale * c;
+        const double sc = scale * c * (group_scale ? group_scale[gp] : 1.0);
         const double* pg = phi + gp * N;
         for (int64_t i = 0; i < N; i++)
           t[i] += sc * pg[i];
       }
       if (!any)
         continue;
-      // out += M t
       double* dst = out + (m * G + g) * N;
+      if (factor) {
+        // out += L t, t holding L^T times the physical combination
+        linalg::banded::cholesky_apply_lower(factor, N, kd, t);
+        for (int64_t i = 0; i < N; i++)
+          dst[i] += t[i];
+        continue;
+      }
+      // out += M t
       for (int64_t p = 0; p < view.num_pairs; p++)
         dst[view.pair_row[p]] += view.mass[p] * t[view.pair_col[p]];
     }
@@ -398,7 +407,7 @@ void transfer_source(const KernelView& view, const double* transfer,
 
 double transfer_total(const KernelView& view, const double* transfer,
   int64_t num_groups, const double* scalar_flux, const double* basis_integral,
-  const uint8_t* source_mask)
+  const uint8_t* source_mask, const double* group_scale)
 {
   // sum_v (M phi)_v = sum_u (int R_u) phi_u (partition of unity)
   const int64_t N = view.num_dofs;
@@ -415,7 +424,7 @@ double transfer_total(const KernelView& view, const double* transfer,
     double integral = 0.0;
     for (int64_t u = 0; u < N; u++)
       integral += basis_integral[u] * scalar_flux[gp * N + u];
-    total += column * integral;
+    total += column * integral * (group_scale ? group_scale[gp] : 1.0);
   }
   return total;
 }

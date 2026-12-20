@@ -363,18 +363,25 @@ static void register_SweepDriver_impl(
       "outer iteration of solve_fixed_source()/solve_eigenvalue(). Callback "
       "time is excluded from solve_seconds. Pass None to disable.")
     .def("get_scalar_flux", &SweepDriver::get_scalar_flux, py::arg("gid"),
-      "Scalar flux coefficients (*ctrlpts_grid, G).")
+      py::arg("weighted") = false,
+      "Scalar flux coefficients (*ctrlpts_grid, G): physical, or with "
+      "weighted=True the solver's weighted coordinates L^T phi / sqrt(du) "
+      "(mass Cholesky factor, lethargy widths), whose Euclidean norm is the "
+      "L2 norm of its convergence tests.")
     .def("get_moments", &SweepDriver::get_moments, py::arg("gid"),
-      "Flux moments (num_moments, G, N).")
+      py::arg("weighted") = false,
+      "Flux moments (num_moments, G, N): physical (a copy), or with "
+      "weighted=True the stored weighted moments.")
     .def("get_angular_flux",
-      py::overload_cast<int64_t, size_t>(
+      py::overload_cast<int64_t, size_t, bool>(
         &SweepDriver::get_angular_flux, py::const_),
-      py::arg("gid"), py::arg("set"),
+      py::arg("gid"), py::arg("set"), py::arg("weighted") = false,
       "Group set `set`'s angular flux of a patch as a State (sampled: a view "
       "of that set's low-rank flux; full sweep: set 0, every group, dense).")
     .def("get_angular_flux",
-      py::overload_cast<int64_t>(&SweepDriver::get_angular_flux, py::const_),
-      py::arg("gid"),
+      py::overload_cast<int64_t, bool>(
+        &SweepDriver::get_angular_flux, py::const_),
+      py::arg("gid"), py::arg("weighted") = false,
       "Angular flux of a patch as a State in the solver's own form: the full "
       "sweep's dense State (a view, valid until the next solve) or the "
       "sampler's low-rank State narrowed to the patch (one group set).")
@@ -385,7 +392,7 @@ static void register_SweepDriver_impl(
     .def("angular_groups", &SweepDriver::angular_groups, py::arg("set"),
       "Global groups of angular-flux State `set`, in its energy order.")
     .def("get_dense_angular_flux", &SweepDriver::get_dense_angular_flux,
-      py::arg("gid"),
+      py::arg("gid"), py::arg("weighted") = false,
       "Angular flux (*angular_modes, *ctrlpts_grid, G) in TT core order, "
       "dense (the explicit conversion).")
     .def("get_discretization", &SweepDriver::get_discretization, py::arg("gid"))

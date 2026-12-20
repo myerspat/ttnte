@@ -10,11 +10,7 @@ constexpr double SOLUTION_TT_EPS = 1e-14;
 /// Largest spectral-radius estimate used by rho_safety (the target stays
 /// positive).
 constexpr double RHO_CAP = 0.999;
-/// Outers over which rho_safety takes the geometric mean of the ratios of
-/// successive changes, (e_k / e_{k-w})^(1/w): one ratio is noisy (inexact
-/// inners make it jump), and the largest of them let a single noisy ratio
-/// above 1 block convergence for the whole window at a noise floor.
-constexpr size_t RHO_WINDOW = 3;
+// rho_safety's window: rho_estimate() (sweep_solver_weights.cpp)
 
 } // namespace
 
@@ -78,30 +74,6 @@ linalg::State SweepSolver::dense_patch_state(size_t local, bool copy) const
     linalg::DenseEngine(copy ? P.psi.clone() : P.psi), std::move(layout));
 }
 
-std::vector<double> SweepSolver::scalar_flux_snapshot() const
-{
-  std::vector<double> phi;
-  for (const auto& P : patches_) {
-    const double* m = P.moments.template data_ptr<double>();
-    phi.insert(phi.end(), m, m + num_groups_ * P.disc->num_dofs());
-  }
-  return phi;
-}
-
-double SweepSolver::scalar_flux_change(
-  const std::vector<double>& old, bool relative_to_old) const
-{
-  const auto phi = scalar_flux_snapshot();
-  double num = 0.0, den = 0.0;
-  for (size_t i = 0; i < phi.size(); i++) {
-    num += (phi[i] - old[i]) * (phi[i] - old[i]);
-    den += relative_to_old ? old[i] * old[i] : phi[i] * phi[i];
-  }
-  num = global_sum(num);
-  den = global_sum(den);
-  return den > 0 ? std::sqrt(num / den) : 0.0;
-}
-
 double SweepSolver::fission_production() const
 {
   double total = 0.0;
@@ -111,7 +83,8 @@ double SweepSolver::fission_production() const
     total +=
       transfer_total(P.disc->view(), P.fission.template data_ptr<double>(),
         num_groups_, P.moments.template data_ptr<double>(),
-        P.disc->basis_integral().template data_ptr<double>());
+        P.weighted_basis_integral.template data_ptr<double>(), nullptr,
+        energy_unweight_.data());
   }
   return global_sum(total);
 }
@@ -128,14 +101,16 @@ void SweepSolver::update_fission_source()
     transfer_source(P.disc->view(), P.fission.template data_ptr<double>(), 1,
       moment_order_raw_.data(), 1, num_groups_,
       P.moments.template data_ptr<double>(), 1.0 / k_, all.data(), num_groups_,
-      nullptr, P.fission_source.template data_ptr<double>(), scratch);
+      nullptr, P.fission_source.template data_ptr<double>(), scratch,
+      P.mass_factor.template data_ptr<double>(), P.mass_kd,
+      energy_unweight_.data());
   }
 }
 
 void SweepSolver::certify()
 {
   const auto t0 = std::chrono::steady_clock::now();
-  const auto old = scalar_flux_snapshot();
+  const auto old = snapshot({}, false);
   if (eigenvalue_mode_)
     update_fission_source();
   for (size_t s = 0; s < group_indices_.size(); s++) {
@@ -144,7 +119,7 @@ void SweepSolver::certify()
   }
   for (size_t s = 0; s < group_indices_.size(); s++)
     commit_group_set(s);
-  certification_error_ = scalar_flux_change(old, false);
+  certification_error_ = change(snapshot({}, false), old, false);
   if (eigenvalue_mode_) {
     const double k_new = fission_production();
     certification_k_change_ = std::abs(k_new - k_);
@@ -180,7 +155,10 @@ void SweepSolver::outer_iterations(double k_tol)
 
   int64_t it = 0;
   for (; it < config_.max_iter; it++) {
-    const auto old = scalar_flux_snapshot();
+    // The iterate's traces are the previous ones: GMRES unpacks its iterate
+    // into them (the current ones hold the last transport solve's output,
+    // e.g. a Krylov product), and a Richardson commit copies into them
+    const auto old = snapshot({}, false);
     if (eigenvalue_mode_)
       update_fission_source();
 
@@ -194,28 +172,21 @@ void SweepSolver::outer_iterations(double k_tol)
     double error, k_error = 0.0;
     if (eigenvalue_mode_) {
       // As TransportDriver::solve_eigenvalue(): relative to the old flux
-      error = scalar_flux_change(old, true);
+      error = change(snapshot({}, false), old, true);
       const double k_new = fission_production();
       k_error = std::abs(k_new - k_);
       k_ = k_new;
       k_history_.push_back(k_);
     } else {
-      error = scalar_flux_change(old, false);
+      error = change(snapshot({}, false), old, false);
     }
     errors_.push_back(error);
     const double rho = previous_error > 0 ? error / previous_error : 0.0;
     previous_error = error;
     // rho_safety: the change e of a geometric iteration with ratio rho
     // underestimates its error by 1 / (1 - rho); with the geometric mean of
-    // the ratios over the last RHO_WINDOW outers, applied to the flux and to k
-    double rho_hat = 0.0;
-    if (errors_.size() >= 2) {
-      const size_t w = std::min(RHO_WINDOW, errors_.size() - 1);
-      const double first = errors_[errors_.size() - 1 - w];
-      if (first > 0 && errors_.back() > 0)
-        rho_hat =
-          std::pow(errors_.back() / first, 1.0 / static_cast<double>(w));
-    }
+    // the ratios over the last three outers, applied to the flux and to k
+    const double rho_hat = rho_estimate(errors_);
     const double safety =
       config_.rho_safety ? 1.0 - std::min(rho_hat, RHO_CAP) : 1.0;
     const double target = config_.tol * safety;
@@ -226,9 +197,9 @@ void SweepSolver::outer_iterations(double k_tol)
         std::cout << "k = " << std::fixed << std::setprecision(6) << k_
                   << ", dk = " << std::scientific << std::setprecision(2)
                   << k_error << ", ";
-      std::cout << "scalar flux error = " << std::scientific
-                << std::setprecision(4) << error << ", rho = " << std::fixed
-                << std::setprecision(4) << rho << ", rho_hat = " << rho_hat
+      std::cout << "flux change = " << std::scientific << std::setprecision(4)
+                << error << ", rho = " << std::fixed << std::setprecision(4)
+                << rho << ", rho_hat = " << rho_hat
                 << ", group-set sweeps = " << outer_sweeps_.back()
                 << ", inner tol = " << std::scientific << std::setprecision(1)
                 << inner_tol << std::fixed
@@ -367,12 +338,25 @@ typename SweepSolver::Solution::Ptr SweepSolver::solve_eigenvalue(double k_tol)
   return timed_solution();
 }
 
-torch::Tensor SweepSolver::get_scalar_flux(int64_t gid) const
+torch::Tensor SweepSolver::get_scalar_flux(int64_t gid, bool weighted) const
 {
   const auto& P = patches_.at(gid_to_local_.at(gid));
   auto shape = P.disc->shape();
   shape.push_back(num_groups_);
-  return P.moments[0].transpose(0, 1).reshape(shape).contiguous();
+  auto phi = P.moments.narrow(0, 0, 1).clone().contiguous();
+  if (!weighted)
+    weight_moments(P, phi, {}, true);
+  return phi[0].transpose(0, 1).reshape(shape).contiguous();
+}
+
+torch::Tensor SweepSolver::get_moments(int64_t gid, bool weighted) const
+{
+  const auto& P = patches_.at(gid_to_local_.at(gid));
+  if (weighted)
+    return P.moments;
+  auto phi = P.moments.clone().contiguous();
+  weight_moments(P, phi, {}, true);
+  return phi;
 }
 
 typename SweepSolver::Solution::Ptr SweepSolver::timed_solution()
@@ -391,16 +375,17 @@ typename SweepSolver::Solution::Ptr SweepSolver::timed_solution()
   return solution;
 }
 
-linalg::State SweepSolver::get_angular_flux(int64_t gid) const
+linalg::State SweepSolver::get_angular_flux(int64_t gid, bool weighted) const
 {
   if (sampled_transport() && samplers_.size() > 1)
     throw utils::runtime_error(ctx("get_angular_flux"),
       std::to_string(samplers_.size()) +
         " group sets: name one, get_angular_flux(gid, set)");
-  return get_angular_flux(gid, 0);
+  return get_angular_flux(gid, 0, weighted);
 }
 
-linalg::State SweepSolver::get_angular_flux(int64_t gid, size_t set) const
+linalg::State SweepSolver::get_angular_flux(
+  int64_t gid, size_t set, bool weighted) const
 {
   const size_t local = gid_to_local_.at(gid);
   const auto& P = patches_.at(local);
@@ -412,8 +397,10 @@ linalg::State SweepSolver::get_angular_flux(int64_t gid, size_t set) const
       throw utils::runtime_error(ctx("get_angular_flux"),
         "No low-rank flux held: set store_angular_flux (or the sampler's "
         "keep_angular_flux)");
-    return samplers_[set]->flux_state().narrow(
+    auto view = samplers_[set]->flux_state().narrow(
       tensor::Dimension::SPACE, fiber_offsets_[local], P.disc->num_dofs());
+    return weighted ? weight_state(view, local, group_indices_[set], false)
+                    : view;
   }
   if (set != 0)
     throw utils::runtime_error(ctx("get_angular_flux"),
@@ -421,10 +408,15 @@ linalg::State SweepSolver::get_angular_flux(int64_t gid, size_t set) const
   if (!P.psi.defined())
     throw utils::runtime_error(ctx("get_angular_flux"),
       "The angular flux is only kept with store_angular_flux = true");
-  return dense_patch_state(local, false);
+  if (!weighted)
+    return dense_patch_state(local, false);
+  std::vector<int64_t> all(num_groups_);
+  std::iota(all.begin(), all.end(), 0);
+  return weight_state(dense_patch_state(local, false), local, all, false);
 }
 
-torch::Tensor SweepSolver::get_dense_angular_flux(int64_t gid) const
+torch::Tensor SweepSolver::get_dense_angular_flux(
+  int64_t gid, bool weighted) const
 {
   const size_t local = gid_to_local_.at(gid);
   const auto& P = patches_.at(local);
@@ -444,6 +436,11 @@ torch::Tensor SweepSolver::get_dense_angular_flux(int64_t gid) const
     for (size_t s = 0; s < samplers_.size(); s++)
       psi.index_copy_(1, torch::tensor(group_indices_[s], torch::kInt64),
         sampled_patch_psi(s, local));
+  }
+  if (weighted) {
+    std::vector<int64_t> all(num_groups_);
+    std::iota(all.begin(), all.end(), 0);
+    psi = weight_psi(local, psi, all, false);
   }
   std::vector<int64_t> shape = angular_modes();
   for (auto s : P.disc->shape())

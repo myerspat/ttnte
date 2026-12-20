@@ -192,6 +192,23 @@ struct SweepConfig {
   /// shrinking (rho near 1, e.g. at a truncation noise floor) does not
   /// converge.
   bool rho_safety = true;
+  /// Highest Legendre order l of the flux moments in the convergence tests
+  /// of the outer and Richardson iterations (0: the scalar flux only; -1:
+  /// every moment). The tests are relative L2 changes (the solver stores the
+  /// moments weighted, z = L^T phi / sqrt(du): mass Cholesky factor in space,
+  /// per unit lethargy in energy, so their Euclidean norm is the L2 norm).
+  /// GMRES always converges its whole unknown.
+  int64_t convergence_order = -1;
+  /// Also require the lagged face traces (reflective faces, cycle-broken
+  /// interfaces) to change by less than the tolerance, relative to their own
+  /// L2 norm (face mass, quadrature weights in angle, lethargy in energy):
+  /// the change tested is max(moments, traces). GMRES always carries them in
+  /// its unknown. Off by default: under sampled transport the traces are
+  /// evaluated from the low-rank flux, whose accuracy is controlled in the
+  /// volume L2 norm, not on faces, so their change stalls above the tolerance
+  /// (2026-12-19: a reflective cross case at 5e-4 for 300 outers, 1.8e5 sweep
+  /// equivalents, against 2 outers with the moments alone).
+  bool converge_traces = false;
   /// Faces whose upwind integral is below this fraction of the face area
   /// carry no sweep dependency for a direction.
   double face_weight_tol = 1e-12;

@@ -184,7 +184,6 @@ std::vector<int64_t> SweepSolver::initial_directions() const
 void SweepSolver::build_samplers()
 {
   samplers_.clear();
-  mass_bands_.clear(); // a new setup: new patches
   if (!sampled_transport())
     return;
   // TODO: exchange tasks and reductions for multi-rank samplers
@@ -239,20 +238,12 @@ sampling::SamplingProblem SweepSolver::sampling_problem(size_t s)
   problem.initial_directions = initial_directions();
   problem.patch_offsets = fiber_offsets_;
   // The problem carries the data of every weighting factor; each sampler
-  // applies the factors its own config enables. The mass bands are packed
-  // once per setup and shared by every set's problem (FiberStore clones
-  // them before factoring)
-  if (mass_bands_.size() != patches_.size()) {
-    mass_bands_.clear();
-    for (const auto& P : patches_)
-      mass_bands_.push_back(
-        linalg::banded::symmetric_band_from_pairs(P.disc->pair_row(),
-          P.disc->pair_col(), P.disc->mass_values(), P.disc->num_dofs())
-          .first);
-  }
-  for (const auto& P : patches_)
+  // applies the factors its own config enables. The mass factors are the
+  // solver's own (build_weights), shared read only by every set's store
+  for (const auto& P : patches_) {
     problem.patch_shapes.push_back(P.disc->shape());
-  problem.mass_bands = mass_bands_;
+    problem.mass_factors.push_back(P.mass_factor);
+  }
   // Lethargy widths when the cross sections carry their group boundaries
   // (the server checked them: G + 1, decreasing, positive)
   const auto widths = xs_server_->lethargy_widths();
@@ -317,8 +308,12 @@ void SweepSolver::reset_state(bool unit_scalar_flux)
   incremental_solves_ = full_solves_ = 0;
   for (auto& P : patches_) {
     P.moments.zero_();
-    if (unit_scalar_flux)
-      P.moments[0].fill_(1.0);
+    if (unit_scalar_flux) {
+      // A unit physical scalar flux, in the weighted coordinates
+      auto phi = P.moments.narrow(0, 0, 1);
+      phi.fill_(1.0);
+      weight_moments(P, phi, {}, false);
+    }
     for (size_t f = 0; f < P.links.size(); f++) {
       for (auto* t : {&P.trace_current[f], &P.trace_previous[f],
              &P.ghost_current[f], &P.ghost_previous[f]})
@@ -448,8 +443,9 @@ void SweepSolver::build_dag()
     auto it = local_side.find(static_cast<int64_t>(k));
     if (it == local_side.end())
       continue;
-    const auto& P = patches_[it->second.first];
+    auto& P = patches_[it->second.first];
     pair_index[k] = pair_count[P.links[it->second.second].remote_rank]++;
+    P.links[it->second.second].pair_index = pair_index[k];
   }
   recvs_.assign(sets.size(), {});
   sends_.assign(sets.size(), {});
@@ -1249,6 +1245,7 @@ void SweepSolver::setup(const math::QuadratureSet::Ptr& qset,
     std::max<int64_t>(1, config_.num_threads));
   build_dag();
   build_range_dag();
+  build_weights();
   build_samplers();
   is_setup_ = true;
 

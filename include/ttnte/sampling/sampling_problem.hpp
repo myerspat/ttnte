@@ -41,6 +41,11 @@ struct SamplingProblem {
   /// Per patch, the lower band (n_P, kd + 1) of its mass matrix (L2
   /// weighting in space); empty for no spatial weighting.
   std::vector<torch::Tensor> mass_bands;
+  /// Per patch, the lower band (n_P, kd + 1) of the mass matrix's Cholesky
+  /// factor L (M = L L^T), already factored: when given, used instead of
+  /// mass_bands, read only and not copied (the sweep solver passes its
+  /// PatchState::mass_factor, so every group set's store shares it).
+  std::vector<torch::Tensor> mass_factors;
   /// (num_groups) lethargy widths ln(E_{g-1} / E_g), all positive, for the
   /// energy weighting 1 / sqrt(du_g); empty for uniform weighting.
   std::vector<double> lethargy_widths;
