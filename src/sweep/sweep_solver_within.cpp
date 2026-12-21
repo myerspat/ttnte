@@ -444,7 +444,8 @@ double SweepSolver::global_tolerance_scale(size_t s) const
   // into one relative to the whole flux (global_inner_tolerance): a set
   // carrying 1% of the flux only needs its error at tol of the whole, so it
   // may solve to about 100 tol of its own. Measured on the current
-  // iterate's scalar flux (moment 0), in the outer test's coefficient norm
+  // iterate in the convergence tests' norm: the weighted (L2) moments of
+  // orders <= convergence_order (snapshot())
   const auto& groups = group_indices_[s];
   std::vector<uint8_t> in_set(num_groups_, 0);
   for (int64_t g : groups)
@@ -455,14 +456,20 @@ double SweepSolver::global_tolerance_scale(size_t s) const
   for (const auto& P : patches_) {
     const int64_t N = P.disc->num_dofs();
     const double* m = P.moments.template data_ptr<double>();
-    // The first G * N entries are moment 0 (the scalar flux)
-    for (int64_t g = 0; g < num_groups_; g++) {
-      double sum = 0.0;
-      for (int64_t i = g * N; i < (g + 1) * N; i++)
-        sum += m[i] * m[i];
-      all += sum;
-      if (in_set[g])
-        set += sum;
+    const int64_t M = harmonics_.size(1);
+    for (int64_t k = 0; k < M; k++) {
+      if (config_.convergence_order >= 0 &&
+          moment_order_raw_[k] > config_.convergence_order)
+        continue;
+      for (int64_t g = 0; g < num_groups_; g++) {
+        double sum = 0.0;
+        const double* z = m + (k * num_groups_ + g) * N;
+        for (int64_t i = 0; i < N; i++)
+          sum += z[i] * z[i];
+        all += sum;
+        if (in_set[g])
+          set += sum;
+      }
     }
     if (P.fission.defined()) {
       // Fission production of all groups' flux, and of the set's
@@ -549,7 +556,7 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
       const auto now = snapshot(groups, true, true);
       const auto before = snapshot(groups, false, false);
       commit_group_set(s);
-      delta = change(now, before, false);
+      delta = change(now, before);
       history.push_back(delta);
       target = config_.rho_safety ? tol * (1.0 - rho_estimate(history)) : tol;
       report_progress(s, it + 1, delta, "Richardson");

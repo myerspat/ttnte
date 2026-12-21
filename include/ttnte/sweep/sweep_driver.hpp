@@ -760,10 +760,9 @@ private:
     bool from_next = false) const;
   /// @return max(||dz|| / ||z||, ||dy|| / ||y||): the relative L2 changes of
   /// the moments and (if converge_traces and there are lagged traces) of the
-  /// traces between two snapshots, each relative to `ref`'s new (`a`) or
-  /// old (`b`) norm.
-  double change(
-    const Snapshot& a, const Snapshot& b, bool relative_to_old) const;
+  /// traces from snapshot `b` to `a`, each relative to the new snapshot's
+  /// (`a`'s) norm, in every iteration and mode.
+  double change(const Snapshot& a, const Snapshot& b) const;
 
   /// @brief Energy factors: 1 / sqrt(du_g) (weight) and sqrt(du_g)
   /// (unweight) per group, 1 without group boundaries.

@@ -248,17 +248,15 @@ SweepSolver::Snapshot SweepSolver::snapshot(
   return out;
 }
 
-double SweepSolver::change(
-  const Snapshot& a, const Snapshot& b, bool relative_to_old) const
+double SweepSolver::change(const Snapshot& a, const Snapshot& b) const
 {
   auto relative = [&](const std::vector<double>& x,
                     const std::vector<double>& y, bool any_rank) {
     double num = 0.0, den = 0.0;
     for (size_t i = 0; i < x.size(); i++) {
       const double d = x[i] - y[i];
-      const double r = relative_to_old ? y[i] : x[i];
       num += d * d;
-      den += r * r;
+      den += x[i] * x[i];
     }
     if (any_rank) {
       num = global_sum(num);

@@ -240,3 +240,39 @@ def test_without_group_bounds_energy_is_unweighted():
         assert (z**2).sum().item() == pytest.approx(
             _l2sq(phi, mass, ones).item(), rel=1e-12
         )
+
+
+@pytest.mark.parametrize("nd", [1, 2])
+def test_eigenvalue_outer_change_is_relative_to_the_new_iterate(nd):
+    # The same test as fixed source: ||phi^(n+1) - phi^(n)|| / ||phi^(n+1)||
+    mesh, xs = BUILDERS[nd](G, True, True)  # reflective, fissile
+    xs.group_bounds = _bounds()
+    sw = driver(nd, mesh, xs)
+    snaps = []
+    sw.set_callback(
+        lambda d: snaps.append({g: d.get_moments(g).clone() for g in d.local_gids})
+    )
+    sw.setup(
+        quadrature(nd),
+        SweepConfig(
+            tol=1e-15,
+            inner_tol=1e-15,
+            max_iter=5,
+            inner_max_iter=2,
+            verbose=False,
+            inner_solver=InnerSolver.RICHARDSON,
+        ),
+    )
+    sw.solve_eigenvalue(1e-15)
+    errors, mass = list(sw.errors), _mass(sw)
+    assert len(snaps) == len(errors) >= 3
+    for k in range(1, len(errors)):
+        new = _expected(snaps[k], snaps[k - 1], mass, -1, sw.moment_order)
+        assert errors[k] == pytest.approx(new, rel=1e-9)
+        # ... and not relative to the old iterate
+        old_den = sum(_l2sq(snaps[k - 1][g], mass[g]) for g in mass)
+        new_den = sum(_l2sq(snaps[k][g], mass[g]) for g in mass)
+        if abs(old_den / new_den - 1) > 1e-6:
+            assert errors[k] != pytest.approx(
+                new * (new_den / old_den) ** 0.5, rel=1e-9
+            )

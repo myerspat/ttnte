@@ -119,7 +119,7 @@ void SweepSolver::certify()
   }
   for (size_t s = 0; s < group_indices_.size(); s++)
     commit_group_set(s);
-  certification_error_ = change(snapshot({}, false), old, false);
+  certification_error_ = change(snapshot({}, false), old);
   if (eigenvalue_mode_) {
     const double k_new = fission_production();
     certification_k_change_ = std::abs(k_new - k_);
@@ -169,16 +169,15 @@ void SweepSolver::outer_iterations(double k_tol)
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
         .count());
 
-    double error, k_error = 0.0;
+    // Relative to the new iterate in both modes (a fixed-source solve starts
+    // from zero, so the old one would be no reference; OpenSn's eq. 13c)
+    const double error = change(snapshot({}, false), old);
+    double k_error = 0.0;
     if (eigenvalue_mode_) {
-      // As TransportDriver::solve_eigenvalue(): relative to the old flux
-      error = change(snapshot({}, false), old, true);
       const double k_new = fission_production();
       k_error = std::abs(k_new - k_);
       k_ = k_new;
       k_history_.push_back(k_);
-    } else {
-      error = change(snapshot({}, false), old, false);
     }
     errors_.push_back(error);
     const double rho = previous_error > 0 ? error / previous_error : 0.0;
