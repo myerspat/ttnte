@@ -538,10 +538,11 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
     // yet). Only sampled transport reads sampling_tol_
     double delta = std::numeric_limits<double>::infinity();
     bool stopped = false;
-    // With rho_safety the target is (1 - rho) tol, rho estimated from this
-    // solve's changes (rho_estimate), as for the outer iteration
-    std::vector<double> history;
-    double target = tol;
+    // The inner tolerance is a forcing schedule (inner_tolerance()), not an
+    // accuracy target: no (1 - rho) here. The outer test carries rho_safety
+    // and fixes the final accuracy. (2026-12-23: with (1 - rho) the thermal
+    // groups' inner rho near 1 drove every inner solve to near convergence,
+    // 107-237 sweeps an outer against 8-50, and capped the cross layouts)
     for (int64_t it = 0; it < config_.inner_max_iter; it++) {
       sampling_tol_ =
         config_.sampling_relax
@@ -557,13 +558,11 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
       const auto before = snapshot(groups, false, false);
       commit_group_set(s);
       delta = change(now, before);
-      history.push_back(delta);
-      target = config_.rho_safety ? tol * (1.0 - rho_estimate(history)) : tol;
       report_progress(s, it + 1, delta, "Richardson");
       // A sampler iterating on a representation the moments do not show
       // (Han et al.'s DEIM inner loop) holds the stop until it is settled
       if (delta == 0.0 ||
-          (delta < target && samplers_settled(static_cast<int64_t>(s)))) {
+          (delta < tol && samplers_settled(static_cast<int64_t>(s)))) {
         stopped = true;
         break;
       }
@@ -571,7 +570,7 @@ int64_t SweepSolver::inner_solve(size_t s, bool jacobi)
     // Out of inner iterations with the moments within tolerance: only an
     // unsettled sampler (a DEIM stage awaiting its angular update) held the
     // stop, which a failed solve would otherwise not show
-    if (!stopped && delta < target && config_.verbose && comm_.rank() == 0)
+    if (!stopped && delta < tol && config_.verbose && comm_.rank() == 0)
       std::cout << "-- warning: within-group-set Richardson (set " << s
                 << ") reached inner_max_iter (" << config_.inner_max_iter
                 << ") with the change within tolerance but a sampler not "

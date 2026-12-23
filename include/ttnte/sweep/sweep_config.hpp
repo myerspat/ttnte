@@ -190,7 +190,8 @@ struct SweepConfig {
   /// slowly converging iterations are not mistaken for converged ones (OpenSn's
   /// criterion, there for the flux only). An iteration whose changes stop
   /// shrinking (rho near 1, e.g. at a truncation noise floor) does not
-  /// converge.
+  /// converge. Outer tests only: the within-group-set tolerance is a forcing
+  /// schedule (inner_forcing), not an accuracy target.
   bool rho_safety = true;
   /// Highest Legendre order l of the flux moments in the convergence tests
   /// of the outer and Richardson iterations (0: the scalar flux only; -1:
@@ -234,7 +235,9 @@ struct SweepConfig {
   /// max(tol_min, sampling_inner_factor delta_{k-1})), delta_{k-1} the last
   /// relative change of the set's moments (sampling_max_tol at the first).
   double sampling_inner_factor = 0.1;
-  bool sampling_relax = true;
+  /// Off by default (2026-12-23): every sampled solve at tol_min, as the
+  /// studies run it.
+  bool sampling_relax = false;
   double sampling_max_tol = 1e-2;
   /// Intra-op threads of a sampler's linear algebra, capped by num_threads
   /// (<= 0: num_threads). Its matrices are small (ranks times the fiber

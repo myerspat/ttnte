@@ -19,5 +19,5 @@ def test_old_names_removed(old):
 
 def test_defaults_unchanged():
     cfg = SweepConfig()
-    assert cfg.sampling_inner_factor == 0.1 and cfg.sampling_relax
+    assert cfg.sampling_inner_factor == 0.1 and not cfg.sampling_relax
     assert cfg.sampling_max_tol == 1e-2 and cfg.sampling_threads == 16
