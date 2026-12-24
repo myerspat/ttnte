@@ -143,7 +143,10 @@ struct SweepConfig {
   /// outer iteration converges only after an outer solved to at most
   /// max(tol, floor): a loosely solved outer can change the flux little
   /// without being close (a false convergence after a large change).
-  double inner_forcing = 0.0;
+  /// 0.5 by default (2026-12-24, parameter selection on VERA Problem 1:
+  /// 11-17% fewer cross sweeps than 0.1 at matched error, the full-rank
+  /// sweep insensitive within 1% over 0.01-0.5).
+  double inner_forcing = 0.5;
   /// Maximum sweeps of one within-group-set solve (1 with RICHARDSON and
   /// JACOBI is classic source iteration).
   int64_t inner_max_iter = 1000;

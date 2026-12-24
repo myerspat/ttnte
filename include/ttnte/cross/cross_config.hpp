@@ -81,8 +81,11 @@ struct CrossConfig {
   double gram_floor = 1e-7;
   /// Forward-pass truncation, as a fraction of the per-bond share of tol
   /// (the backward pass uses the full share): the forward cores are refitted
-  /// in the backward pass, so they keep more rank. In (0, 1].
-  double forward_truncation_share = 0.1;
+  /// in the backward pass, so they keep more rank. In (0, 1]. 0.2 by default
+  /// (2026-12-24, parameter selection on VERA Problem 1, with inner_forcing
+  /// 0.5: 20-28% fewer sweeps than 0.1 at matched error in mu|E|(gamma,x),
+  /// none lost in the 2-core layout).
+  double forward_truncation_share = 0.2;
   /// Smallest sigma_min / sigma_max of a basis inverted through its Gram
   /// matrix (Cholesky, relative error about eps / ratio^2); below it the
   /// pseudo-inverse. Selection aims far above it (select_cond). In (0, 1).
