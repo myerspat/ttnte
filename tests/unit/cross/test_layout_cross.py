@@ -556,7 +556,7 @@ def test_tuning_fields_take_effect():
     one changes the run (a coarser forward truncation keeps fewer forward ranks)."""
     c = CrossConfig()
     assert (c.forward_truncation_share, c.gram_solve_min_ratio, c.gram_floor) == (
-        0.1,
+        0.2,
         1e-4,
         1e-7,
     )

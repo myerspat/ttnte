@@ -262,9 +262,10 @@ struct SweepConfig {
   /// solve ends without meeting its tolerance (the cross out of passes,
   /// CrossConfig::max_sweeps, or stalled), instead of using its unconverged
   /// approximation. An unconverged approximation is as far off as the pass
-  /// budget left it, so the iteration around it stalls at that error; off by
-  /// default (the approximation is used, its RunRecord::converged false).
-  bool stop_on_sampler_failure = false;
+  /// budget left it, so the iteration around it stalls at that error. On by
+  /// default since 2026-12-24; off uses the approximation (its
+  /// RunRecord::converged false).
+  bool stop_on_sampler_failure = true;
   /// One thread and no cross-rank traces: run the full sweep's chunks in a
   /// fixed order (one task) instead of through the task graph, so the
   /// moments are added in a fixed order and the sweep is reproducible

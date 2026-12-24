@@ -28,6 +28,9 @@ def _solve(num_dim, transport, global_tol, tol=1e-5):
         transport=transport,
         cross=CrossConfig(tol=1e-4),
         global_inner_tolerance=global_tol,
+        # The scaling on its own: forcing (on by default since 2026-12-24)
+        # already loosens the inner solves
+        inner_forcing=0.0,
     )
     sw.setup(quadrature(num_dim), cfg)
     sw.solve_fixed_source()

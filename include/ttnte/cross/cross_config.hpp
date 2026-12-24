@@ -31,8 +31,10 @@ struct CrossConfig {
   bool keep_angular_flux = false;
   /// Index selection adds blocks until the chosen rows have sigma_min /
   /// sigma_max >= select_cond, which bounds the amplification of the
-  /// least-squares fits (in (0, 1)).
-  double select_cond = 1e-2;
+  /// least-squares fits (in (0, 1)). 0.1 by default (1e-2 before
+  /// 2026-12-24; the parameter selection on VERA Problem 1 found 0.01 0-19%
+  /// costlier at matched error).
+  double select_cond = 0.1;
   /// Among the blocks scoring at least select_near times the best, the
   /// selection takes the one needing the fewest new sweeps (in (0, 1]; 1:
   /// always the best score).
